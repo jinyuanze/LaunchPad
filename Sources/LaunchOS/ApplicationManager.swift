@@ -1408,19 +1408,85 @@ public final class ApplicationManager: ObservableObject {
         }
     }
 
-    public func addAppToDock(_ app: LaunchpadApp) {
-        // Observed in LaunchOS __cstring: uses defaults write com.apple.dock persistent-apps or Finder Ctrl+Shift+Cmd+T
-        let tileXml = "<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>\(app.url.path)</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>"
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        task.arguments = ["write", "com.apple.dock", "persistent-apps", "-array-add", tileXml]
-        try? task.run()
-        task.waitUntilExit()
+    /// Checks if `url` is already present in `com.apple.dock` `persistent-apps` (`0x100073a5c`–`0x100073e7c`)
+    public static func isAppInDock(_ url: URL) -> Bool {
+        let targetStr = url.standardizedFileURL.absoluteString
+        guard let persistentApps = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString) as? [[String: Any]] else {
+            return false
+        }
+        for item in persistentApps {
+            guard let tileData = item["tile-data"] as? [String: Any],
+                  let fileData = tileData["file-data"] as? [String: Any],
+                  let cfURLString = fileData["_CFURLString"] as? String,
+                  let itemURL = URL(string: cfURLString) else {
+                continue
+            }
+            if itemURL.standardizedFileURL.absoluteString == targetStr {
+                return true
+            }
+        }
+        return false
+    }
 
+    /// Adds `url` to `com.apple.dock` `persistent-apps` (`0x100073e80`–`0x1000744ac`)
+    public static func addAppURLToDock(_ url: URL) {
+        guard !isAppInDock(url) else { return }
+        guard var persistentApps = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString) as? [[String: Any]] else {
+            return
+        }
+        let targetStr = url.standardizedFileURL.absoluteString
+        let tileEntry: [String: Any] = [
+            "tile-type": "file-tile",
+            "tile-data": [
+                "file-data": [
+                    "_CFURLString": targetStr,
+                    "_CFURLStringType": 15
+                ]
+            ]
+        ]
+        let mainBundleStr = Bundle.main.bundleURL.standardizedFileURL.absoluteString
+        if targetStr == mainBundleStr {
+            let insertIndex = persistentApps.isEmpty ? 0 : 1
+            persistentApps.insert(tileEntry, at: min(insertIndex, persistentApps.count))
+        } else {
+            persistentApps.append(tileEntry)
+        }
+        CFPreferencesSetAppValue("persistent-apps" as CFString, persistentApps as CFArray, "com.apple.dock" as CFString)
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+        restartDockProcess()
+    }
+
+    /// Removes `url` from `com.apple.dock` `persistent-apps`
+    public static func removeAppURLFromDock(_ url: URL) {
+        let targetStr = url.standardizedFileURL.absoluteString
+        guard let persistentApps = CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString) as? [[String: Any]] else {
+            return
+        }
+        let filtered = persistentApps.filter { item in
+            guard let tileData = item["tile-data"] as? [String: Any],
+                  let fileData = tileData["file-data"] as? [String: Any],
+                  let cfURLString = fileData["_CFURLString"] as? String,
+                  let itemURL = URL(string: cfURLString) else {
+                return true
+            }
+            return itemURL.standardizedFileURL.absoluteString != targetStr
+        }
+        guard filtered.count != persistentApps.count else { return }
+        CFPreferencesSetAppValue("persistent-apps" as CFString, filtered as CFArray, "com.apple.dock" as CFString)
+        CFPreferencesAppSynchronize("com.apple.dock" as CFString)
+        restartDockProcess()
+    }
+
+    /// Restarts Dock via `/usr/bin/killall Dock` (`0x100074128`–`0x1000741bc`)
+    private static func restartDockProcess() {
         let killDock = Process()
         killDock.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
         killDock.arguments = ["Dock"]
         try? killDock.run()
+    }
+
+    public func addAppToDock(_ app: LaunchpadApp) {
+        Self.addAppURLToDock(app.url)
     }
 
     // MARK: - NativeDataManager (Import from System Launchpad DB or Original LaunchOS DB)

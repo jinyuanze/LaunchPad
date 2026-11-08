@@ -201,6 +201,11 @@ public struct PreferencesRootView: View {
                     .onChange(of: state.displayMode) { _, _ in
                         LaunchpadWindowController.shared.reconfigureWindowMode()
                     }
+
+                    Toggle("全屏模式下覆盖程序坞 (Hide Dock)", isOn: $state.hideDock)
+                        .onChange(of: state.hideDock) { _, _ in
+                            LaunchpadWindowController.shared.reconfigureWindowMode()
+                        }
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)

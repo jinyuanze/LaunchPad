@@ -523,6 +523,7 @@ public final class PagerInteractionState: ObservableObject {
     @Published public var isDragging: Bool = false
     @Published public var transitionScale: CGFloat = 1.0
     @Published public var transitionOpacity: Double = 1.0
+    @Published public var screenLayoutRevision: UInt64 = 0
     private init() {}
 }
 
@@ -531,6 +532,268 @@ public enum WindowTransitionState: UInt8 {
     case idle = 0
     case showing = 1
     case hiding = 2
+}
+
+/// Replicates the exact multi-screen, safe-area (Notch / MenuBar / Dock), window/surface sizing,
+/// grid cell (`columnSize`), and dynamic icon sizing (`itemSide`) formulas reverse-engineered from `LaunchOS`:
+/// - `minimumWindowSize(for:)` (`0x10001a814`)
+/// - `updateWindowModeAndFrame` / `surfaceView` (`0x1000195b8` & `0x100019e18`)
+/// - `LaunchpadContentView.layout` (`0x100100f84`–`0x100102608`)
+/// - `maxIconSide(forScreenHeight:)` (`0x1001081d4`) & `computeItemSide` (`0x100108328`)
+public struct LaunchpadScreenLayoutMetrics: Equatable {
+    public let displayMode: DisplayMode
+    public let columns: Int
+    public let rows: Int
+    public let screenFrame: CGRect
+    public let visibleFrame: CGRect
+    public let windowSize: CGSize
+    public let surfaceSize: CGSize
+    public let surfaceOriginInWindow: CGPoint
+    public let safeTopInset: CGFloat
+    public let safeBottomInset: CGFloat
+    public let safeLeftInset: CGFloat
+    public let safeRightInset: CGFloat
+    /// Safe content frame in top-left `surfaceView` coordinates (`LaunchpadRootSpace`)
+    public let safeFrame: CGRect
+    /// Individual grid slot size (`114x108` in `.window` mode; dynamic in `.fullScreen` mode)
+    public let columnSize: CGSize
+    /// Total width of the `columns` grid matrix (`columnSize.width * CGFloat(columns)`)
+    public let gridTotalWidth: CGFloat
+    /// Total height of the `rows` grid matrix (`columnSize.height * CGFloat(rows)`)
+    public let gridTotalHeight: CGFloat
+    /// Left/right margin from `safeFrame.minX` to the grid matrix (`contentX - safeFrame.minX`)
+    public let horizontalMargin: CGFloat
+    /// Top header height inside `safeFrame` (`88.0` in `.fullScreen`, `70.0` in `.window`)
+    public let topHeaderHeight: CGFloat
+    /// Bottom footer height inside `safeFrame` (`72.0` in `.fullScreen`, `38.0` in `.window`)
+    public let bottomFooterHeight: CGFloat
+    /// Search bar frame width (`240.0` in `.fullScreen`, `safeFrame.width` in `.window`) and height (`40.0` in `.fullScreen`, `56.0` in `.window`)
+    public let searchBarSize: CGSize
+    /// Search bar top offset from `safeFrame.minY` (`16.0` in `.fullScreen`, `0.0` in `.window`)
+    public let searchBarTopOffset: CGFloat
+    /// Dynamic icon / folder container side (`74.0` in `.window`, `56..128` in `.fullScreen` quantized to multiples of `8.0`)
+    public let itemSide: CGFloat
+
+    /// `0x10001a814`: `LaunchpadWindowController.minimumWindowSize(for:)`
+    public static func minimumWindowSize(for screen: NSScreen, columns: Int, rows: Int) -> CGSize {
+        let visibleFrame = screen.visibleFrame
+        let cols = CGFloat(max(1, columns))
+        let rws = CGFloat(max(1, rows))
+        // `cols * 114.0 + 44.0` (`22.0 * 2` horizontal padding)
+        let desiredWidth = cols * 114.0 + 44.0
+        // `rows * 108.0 + 56.0 (searchBar) + 24.0 (pageDots) + 28.0 (vertical padding) = rows * 108.0 + 108.0`
+        let desiredHeight = rws * 108.0 + 56.0 + 24.0 + 28.0
+        let maxWidth = max(1.0, visibleFrame.width / 1.05)
+        let maxHeight = max(1.0, visibleFrame.height / 1.05)
+        let width = min(maxWidth, max(100.0, desiredWidth))
+        let height = min(maxHeight, max(100.0, desiredHeight))
+        return CGSize(width: width, height: height)
+    }
+
+    /// `0x1000195b8` & `0x100019e18`: Outer `AlwaysKeyPanel` frame in `.fullScreen` (`screen.frame`) vs `.window` (`ceil(innerSize * 1.05)` clamped to `visibleFrame`)
+    public static func outerWindowFrame(for screen: NSScreen, mode: DisplayMode, columns: Int, rows: Int) -> NSRect {
+        switch mode {
+        case .fullScreen:
+            return screen.frame
+        case .window:
+            let visible = screen.visibleFrame
+            let innerSize = minimumWindowSize(for: screen, columns: columns, rows: rows)
+            let outerWidth = ceil(innerSize.width * 1.05)
+            let outerHeight = ceil(innerSize.height * 1.05)
+            let unclampedX = visible.minX + (visible.width - outerWidth) * 0.5
+            let unclampedY = visible.minY + (visible.height - outerHeight) * 0.5
+            let maxX = max(visible.minX, visible.maxX - outerWidth)
+            let maxY = max(visible.minY, visible.maxY - outerHeight)
+            let x = round(min(max(unclampedX, visible.minX), maxX))
+            let y = round(min(max(unclampedY, visible.minY), maxY))
+            return NSRect(x: x, y: y, width: outerWidth, height: outerHeight)
+        }
+    }
+
+    /// `0x1001081d4`: Step-function maximum `itemSide` cap based on `screen.frame.height`
+    public static func maxIconSide(forScreenHeight screenHeight: CGFloat) -> CGFloat {
+        if screenHeight >= 1080.0 {
+            return 128.0
+        } else if screenHeight >= 1050.0 {
+            return 120.0
+        } else if screenHeight >= 980.0 {
+            return 104.0
+        } else if screenHeight >= 940.0 {
+            return 96.0
+        } else if screenHeight >= 900.0 {
+            return 88.0
+        } else if screenHeight >= 820.0 {
+            return 80.0
+        } else if screenHeight >= 720.0 {
+            return 72.0
+        } else {
+            return 56.0
+        }
+    }
+
+    /// `0x100108328`: Computes dynamic `itemSide` in `.fullScreen` mode, quantized to multiples of `8.0`
+    public static func computeFullScreenItemSide(
+        columnWidth: CGFloat,
+        columnHeight: CGFloat,
+        screenHeight: CGFloat
+    ) -> CGFloat {
+        let titleFont = NSFont.systemFont(ofSize: 13.0, weight: .medium)
+        let labelHeight = ceil(titleFont.boundingRectForFont.height) + 8.0
+        let availHeight = columnHeight - labelHeight
+        let effectiveHeight = availHeight >= 0 ? min(availHeight, columnWidth) : max(0.0, columnWidth)
+        let maxAllowedByCell = max(0.0, floor(effectiveHeight / 8.0) * 8.0)
+        let scaledCellSide = max(0.0, floor((min(columnWidth, columnHeight) * 0.74) / 8.0) * 8.0)
+        let screenCap = maxIconSide(forScreenHeight: screenHeight)
+        return max(48.0, min(screenCap, min(maxAllowedByCell, scaledCellSide)))
+    }
+
+    /// `0x100100f84`–`0x100102608`: Full layout metric calculation for `LaunchpadContentView`
+    public static func compute(
+        for screen: NSScreen,
+        displayMode: DisplayMode,
+        columns: Int,
+        rows: Int,
+        hideDock: Bool
+    ) -> LaunchpadScreenLayoutMetrics {
+        let cols = max(1, columns)
+        let rws = max(1, rows)
+        let baseFrame = screen.frame
+        let visibleFrame = screen.visibleFrame
+
+        switch displayMode {
+        case .window:
+            let innerSize = minimumWindowSize(for: screen, columns: cols, rows: rws)
+            let outerSize = CGSize(width: ceil(innerSize.width * 1.05), height: ceil(innerSize.height * 1.05))
+            let surfaceOrigin = CGPoint(
+                x: round((outerSize.width - innerSize.width) * 0.5),
+                y: round((outerSize.height - innerSize.height) * 0.5)
+            )
+            let safeFrame = CGRect(origin: .zero, size: innerSize)
+
+            // `0x1002ee640`: Fixed `114.0 x 108.0` cell size in `.window` mode (scaled down only if clamped by `visibleFrame / 1.05`)
+            let desiredGridWidth = CGFloat(cols) * 114.0
+            let desiredGridHeight = CGFloat(rws) * 108.0
+            let colW = (safeFrame.width >= desiredGridWidth + 44.0)
+                ? 114.0
+                : max(64.0, (safeFrame.width - 44.0) / CGFloat(cols))
+            let colH = (safeFrame.height >= desiredGridHeight + 108.0)
+                ? 108.0
+                : max(64.0, (safeFrame.height - 108.0) / CGFloat(rws))
+            let columnSize = CGSize(width: colW, height: colH)
+            let gridTotalWidth = colW * CGFloat(cols)
+            let gridTotalHeight = colH * CGFloat(rws)
+            let horizontalMargin = max(22.0, (safeFrame.width - gridTotalWidth) * 0.5)
+
+            // `0x100101ae8` & `0x10012e39c`: Search bar `56.0` at top (`offset 0`), `14.0` gap before row 0 -> `70.0` top header; `38.0` bottom footer
+            let topHeaderHeight: CGFloat = 70.0
+            let bottomFooterHeight: CGFloat = max(24.0, safeFrame.height - topHeaderHeight - gridTotalHeight)
+            let scaleRatio = min(1.0, min(colW / 114.0, colH / 108.0))
+            let itemSide = round(74.0 * scaleRatio)
+
+            return LaunchpadScreenLayoutMetrics(
+                displayMode: .window,
+                columns: cols,
+                rows: rws,
+                screenFrame: baseFrame,
+                visibleFrame: visibleFrame,
+                windowSize: outerSize,
+                surfaceSize: innerSize,
+                surfaceOriginInWindow: surfaceOrigin,
+                safeTopInset: 0.0,
+                safeBottomInset: 0.0,
+                safeLeftInset: 0.0,
+                safeRightInset: 0.0,
+                safeFrame: safeFrame,
+                columnSize: columnSize,
+                gridTotalWidth: gridTotalWidth,
+                gridTotalHeight: gridTotalHeight,
+                horizontalMargin: horizontalMargin,
+                topHeaderHeight: topHeaderHeight,
+                bottomFooterHeight: bottomFooterHeight,
+                searchBarSize: CGSize(width: safeFrame.width, height: 56.0),
+                searchBarTopOffset: 0.0,
+                itemSide: itemSide
+            )
+
+        case .fullScreen:
+            // `0x10010153c`–`0x1001018e0`: Safe Area Insets (MacBook Notch, MenuBar, and optional Dock reservation)
+            let insets = screen.safeAreaInsets
+            let left = max(0.0, insets.left)
+            let right = max(0.0, insets.right)
+            let bottom = max(0.0, insets.bottom)
+            let menuBarHeight = max(0.0, baseFrame.maxY - visibleFrame.maxY)
+            // `0x1001016cc`: `top = (insets.top < 0 || insets.top <= menuBarHeight) ? menuBarHeight : insets.top`
+            let top = (insets.top < 0.0 || insets.top <= menuBarHeight) ? menuBarHeight : insets.top
+
+            var safeLeft = left
+            var safeRight = right
+            var safeBottom = bottom
+            let safeTop = top
+
+            // `0x100101734`–`0x1001017c8`: Subtract Dock margins when `!hideDock`
+            if !hideDock {
+                let dockLeft = max(0.0, visibleFrame.minX - baseFrame.minX)
+                let dockRight = max(0.0, baseFrame.maxX - visibleFrame.maxX)
+                let dockBottom = max(0.0, visibleFrame.minY - baseFrame.minY)
+                safeLeft += dockLeft
+                safeRight += dockRight
+                safeBottom += dockBottom
+            }
+
+            let safeWidth = max(320.0, baseFrame.width - safeLeft - safeRight)
+            let safeHeight = max(320.0, baseFrame.height - safeTop - safeBottom)
+            // In top-left `surfaceView` coordinates (`LaunchpadRootSpace`), `y = safeTop`
+            let safeFrame = CGRect(x: safeLeft, y: safeTop, width: safeWidth, height: safeHeight)
+
+            // `0x10010197c`–`0x100101acc`:
+            // `extraCols = cols > 6 ? (cols - 7) : 0`
+            // `maxGridWidth = CGFloat(extraCols) * 80.0 + 1760.0`
+            // `columnWidth = min(safeFrame.width / CGFloat(cols + 1), maxGridWidth / CGFloat(cols))`
+            let extraCols = cols > 6 ? (cols - 7) : 0
+            let maxGridWidth = CGFloat(extraCols) * 80.0 + 1760.0
+            let columnWidth = min(safeWidth / CGFloat(cols + 1), maxGridWidth / CGFloat(cols))
+
+            // `0x100101ae8`–`0x100101b30`: `gridTotalHeight = safeFrame.height - 88.0 - 72.0` (`= safeFrame.height - 160.0`)
+            let topHeaderHeight: CGFloat = 88.0
+            let bottomFooterHeight: CGFloat = 72.0
+            let gridTotalHeight = max(200.0, safeHeight - topHeaderHeight - bottomFooterHeight)
+            let columnHeight = gridTotalHeight / CGFloat(rws)
+            let columnSize = CGSize(width: columnWidth, height: columnHeight)
+            let gridTotalWidth = columnWidth * CGFloat(cols)
+            let horizontalMargin = max(0.0, (safeWidth - gridTotalWidth) * 0.5)
+
+            let itemSide = computeFullScreenItemSide(
+                columnWidth: columnWidth,
+                columnHeight: columnHeight,
+                screenHeight: baseFrame.height
+            )
+
+            return LaunchpadScreenLayoutMetrics(
+                displayMode: .fullScreen,
+                columns: cols,
+                rows: rws,
+                screenFrame: baseFrame,
+                visibleFrame: visibleFrame,
+                windowSize: baseFrame.size,
+                surfaceSize: baseFrame.size,
+                surfaceOriginInWindow: .zero,
+                safeTopInset: safeTop,
+                safeBottomInset: safeBottom,
+                safeLeftInset: safeLeft,
+                safeRightInset: safeRight,
+                safeFrame: safeFrame,
+                columnSize: columnSize,
+                gridTotalWidth: gridTotalWidth,
+                gridTotalHeight: gridTotalHeight,
+                horizontalMargin: horizontalMargin,
+                topHeaderHeight: topHeaderHeight,
+                bottomFooterHeight: bottomFooterHeight,
+                searchBarSize: CGSize(width: 240.0, height: 40.0),
+                searchBarTopOffset: 16.0,
+                itemSide: itemSide
+            )
+        }
+    }
 }
 
 /// Replicates `LaunchpadWindowController` from LaunchOS binary (`LaunchpadWindowController.swift`)
@@ -549,9 +812,37 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     private var lastShowDate: Date = .distantPast
     private var lastHideDate: Date = .distantPast
     private var desktopWallpaperImage: NSImage?
+    /// Observed at `0x100010ee4`–`0x1000124f4`: `screenObserver` & cached `screenInfo: (count: Int, visibleFrame: CGRect)`
+    private var screenObserver: NSObjectProtocol?
+    private var preferencesObserver: NSObjectProtocol?
+    private var screenInfo: (count: Int, visibleFrame: CGRect) = (0, .zero)
 
     private override init() {
         super.init()
+        let initialScreen = targetScreen()
+        screenInfo = (NSScreen.screens.count, initialScreen.visibleFrame)
+
+        // Observe `NSApplication.didChangeScreenParametersNotification` (`0x100010ee4`–`0x1000124f4`)
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleScreenParametersChanged()
+        }
+
+        preferencesObserver = NotificationCenter.default.addObserver(
+            forName: .preferencesChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            PagerInteractionState.shared.screenLayoutRevision &+= 1
+            if self.panel != nil {
+                self.reconfigureWindowMode(animate: false)
+            }
+        }
+
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.launchos.debug.openFirstFolder"),
             object: nil,
@@ -574,11 +865,51 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let preferencesObserver {
+            NotificationCenter.default.removeObserver(preferencesObserver)
+        }
+    }
+
+    /// Replicates `0x100012190`–`0x1000124f4`:
+    /// Checks `(NSScreen.screens.count, currentScreen.visibleFrame)` against `screenInfo`;
+    /// when changed, updates `screenInfo`, re-computes window & surface frames, triggers layout, and restarts `HotCornersMonitor`.
+    private func handleScreenParametersChanged() {
+        let newCount = NSScreen.screens.count
+        let activeScreen = panel?.screen ?? targetScreen()
+        let newVisibleFrame = activeScreen.visibleFrame
+        if screenInfo.count == newCount && screenInfo.visibleFrame == newVisibleFrame {
+            return
+        }
+        screenInfo = (newCount, newVisibleFrame)
+        PagerInteractionState.shared.screenLayoutRevision &+= 1
+
+        if let panel = panel {
+            let screen = targetScreen()
+            let mode = AppState.shared.displayMode
+            let rect = windowFrame(for: screen, mode: mode)
+            panel.level = windowLevel(for: mode)
+            panel.hasShadow = false
+            panel.setFrame(rect, display: true, animate: false)
+            panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
+            panel.contentView?.needsLayout = true
+            panel.contentView?.layoutSubtreeIfNeeded()
+            if isVisible {
+                WallpaperBackdropController.shared.refreshWallpaper(for: screen, synchronous: false, animated: false)
+            }
+        }
+        HotCornersMonitor.shared.start()
+    }
+
     public func setupWindowIfNeeded() {
         guard panel == nil else { return }
         let screen = targetScreen()
         let mode = AppState.shared.displayMode
         let rect = windowFrame(for: screen, mode: mode)
+        screenInfo = (NSScreen.screens.count, screen.visibleFrame)
 
         let styleMask: NSWindow.StyleMask = [.borderless, .fullSizeContentView]
         let newPanel = AlwaysKeyPanel(
@@ -593,7 +924,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         newPanel.appearance = NSAppearance(named: .darkAqua)
         newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
-        newPanel.hasShadow = (mode == .window)
+        newPanel.hasShadow = false
         newPanel.titleVisibility = .hidden
         newPanel.titlebarAppearsTransparent = true
         newPanel.isMovable = false
@@ -614,16 +945,20 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         self.panel = newPanel
     }
 
-    public func reconfigureWindowMode() {
+    public func reconfigureWindowMode(animate: Bool = true) {
         guard let panel = panel else { return }
         let screen = targetScreen()
         let mode = AppState.shared.displayMode
         let rect = windowFrame(for: screen, mode: mode)
+        screenInfo = (NSScreen.screens.count, screen.visibleFrame)
+        PagerInteractionState.shared.screenLayoutRevision &+= 1
 
-        panel.hasShadow = (mode == .window)
+        panel.hasShadow = false
         panel.level = windowLevel(for: mode)
-        panel.setFrame(rect, display: true, animate: true)
+        panel.setFrame(rect, display: true, animate: animate)
         panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
+        panel.contentView?.needsLayout = true
+        panel.contentView?.layoutSubtreeIfNeeded()
     }
 
     public func toggle() {
@@ -659,9 +994,11 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         let screen = targetScreen()
         let mode = AppState.shared.displayMode
         let rect = windowFrame(for: screen, mode: mode)
+        screenInfo = (NSScreen.screens.count, screen.visibleFrame)
+        pager.screenLayoutRevision &+= 1
 
         panel.level = windowLevel(for: mode)
-        panel.hasShadow = (mode == .window)
+        panel.hasShadow = false
         panel.setFrame(rect, display: true)
         panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
 
@@ -768,8 +1105,13 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
     private func windowLevel(for mode: DisplayMode) -> NSWindow.Level {
         if mode == .fullScreen {
-            // Above MenuBar (24) and Dock (20) so all 4 edges are completely covered
-            return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+            if AppState.shared.hideDock {
+                // Above MenuBar (24) and Dock (20) so all 4 edges are completely covered
+                return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+            } else {
+                // Just below Dock (`kCGDockWindowLevelKey = 20`) so the macOS Dock remains visible inside the reserved `safeFrame` Dock inset (`0x100101734`)
+                return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) - 1)
+            }
         } else {
             return .floating
         }
@@ -787,28 +1129,62 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         return targetScreen()
     }
 
-    private func targetScreen() -> NSScreen {
+    /// Replicates `LaunchpadWindowController.resolveTargetScreen()` (`0x10002beac` & `0x10002bbe8`)
+    public func targetScreen() -> NSScreen {
+        let screens = NSScreen.screens
+        guard let fallback = NSScreen.main ?? screens.first else {
+            return NSScreen.screens[0]
+        }
         switch AppState.shared.showOn {
-        case .cursor, .active:
+        case .primary:
+            // `0x10002bee0`: `NSScreen.screens.first`
+            return screens.first ?? fallback
+        case .active:
+            // `0x10002bf34`: `NSScreen.main ?? NSScreen.screens.first`
+            return NSScreen.main ?? screens.first ?? fallback
+        case .cursor:
+            // `0x10002bf60`: Screen containing `NSEvent.mouseLocation`
             let mouseLoc = NSEvent.mouseLocation
-            return NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main ?? NSScreen.screens.first!
-        case .primary, .dock:
-            return NSScreen.screens.first ?? NSScreen.main!
+            return screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? fallback
+        case .dock:
+            // `0x10002bbe8`: Screen containing the macOS Dock (detected via `visibleFrame` vs `frame` Dock insets)
+            if let dockScreen = Self.resolveDockScreen(from: screens) {
+                return dockScreen
+            }
+            return fallback
         }
     }
 
-    private func windowFrame(for screen: NSScreen, mode: DisplayMode) -> NSRect {
-        switch mode {
-        case .fullScreen:
-            return screen.frame
-        case .window:
-            let visible = screen.visibleFrame
-            let width = round(min(max(visible.width * 0.80, 980), 1480))
-            let height = round(min(max(visible.height * 0.82, 680), 960))
-            let x = round(visible.origin.x + (visible.width - width) / 2.0)
-            let y = round(visible.origin.y + (visible.height - height) / 2.0)
-            return NSRect(x: x, y: y, width: width, height: height)
+    /// Replicates `0x10002bbe8`: Finds the screen where `visibleFrame` is inset at bottom/left/right by the Dock
+    private static func resolveDockScreen(from screens: [NSScreen]) -> NSScreen? {
+        var bestScreen: NSScreen?
+        var maxDockInset: CGFloat = 0.0
+        for screen in screens {
+            let f = screen.frame
+            let v = screen.visibleFrame
+            let dockBottom = max(0.0, v.minY - f.minY)
+            let dockLeft = max(0.0, v.minX - f.minX)
+            let dockRight = max(0.0, f.maxX - v.maxX)
+            let inset = max(dockBottom, max(dockLeft, dockRight))
+            if inset > maxDockInset {
+                maxDockInset = inset
+                bestScreen = screen
+            }
         }
+        return maxDockInset > 1.0 ? bestScreen : nil
+    }
+
+    /// Replicates `0x1000195b8`, `0x100019e18`, & `0x10001a814`:
+    /// - `.fullScreen`: `screen.frame`
+    /// - `.window`: `ceil(minimumWindowSize(for: screen) * 1.05)` centered and clamped in `screen.visibleFrame`
+    private func windowFrame(for screen: NSScreen, mode: DisplayMode) -> NSRect {
+        let state = AppState.shared
+        return LaunchpadScreenLayoutMetrics.outerWindowFrame(
+            for: screen,
+            mode: mode,
+            columns: state.columnsPerPage,
+            rows: state.rowsPerPage
+        )
     }
 }
 
@@ -965,8 +1341,10 @@ public final class LaunchpadDragSession: ObservableObject {
     public var openedFolderCardFrame: CGRect = .zero
     /// App cell frames inside the opened folder in `"LaunchpadRootSpace"`
     public var openedFolderAppFrames: [String: CGRect] = [:]
-    /// Current container size for edge page-flip detection & mathematical slot calculation
+    /// Current container size (`surfaceSize`) for edge page-flip detection & mathematical slot calculation
     public var containerSize: CGSize = .zero
+    /// Latest reverse-engineered screen & safe-area layout metrics (`0x100100f84`–`0x100102608`)
+    public var currentMetrics: LaunchpadScreenLayoutMetrics? = nil
 
     /// Press feedback state (`isPressed`, `0.8` alpha at `0x10015b73c`)
     @Published public var pressedItemID: String? = nil
@@ -1024,9 +1402,14 @@ public final class LaunchpadDragSession: ObservableObject {
             }
             guard self.containerSize.height > 0 else { return event }
 
-            // Convert NSWindow bottom-left coordinates into top-left `"LaunchpadRootSpace"` coordinates
+            // Convert NSWindow bottom-left coordinates into top-left `surfaceView` (`"LaunchpadRootSpace"`) coordinates
             let winPoint = event.locationInWindow
-            let rootPoint = CGPoint(x: winPoint.x, y: self.containerSize.height - winPoint.y)
+            let windowHeight = self.currentMetrics?.windowSize.height ?? self.containerSize.height
+            let surfaceOrigin = self.currentMetrics?.surfaceOriginInWindow ?? .zero
+            let rootPoint = CGPoint(
+                x: winPoint.x - surfaceOrigin.x,
+                y: (windowHeight - winPoint.y) - surfaceOrigin.y
+            )
 
             switch event.type {
             case .leftMouseDragged:
@@ -1086,21 +1469,20 @@ public final class LaunchpadDragSession: ObservableObject {
         return draggedFolderApp?.id == appID
     }
 
-    // MARK: - Mathematical Main Grid Slot Geometry (`0x10010b33c`–`0x10010c3d0`)
+    // MARK: - Mathematical Main Grid Slot Geometry (`0x10010b33c`–`0x10010c3d0` & `0x100100f84`–`0x100102608`)
 
-    public func mainGridMetrics() -> (cols: Int, rows: Int, topHeaderHeight: CGFloat, horizontalMargin: CGFloat, cellWidth: CGFloat, cellHeight: CGFloat) {
+    public func mainGridMetrics() -> (cols: Int, rows: Int, gridOriginX: CGFloat, gridOriginY: CGFloat, cellWidth: CGFloat, cellHeight: CGFloat, itemSide: CGFloat) {
         let state = AppState.shared
-        let cols = max(4, state.columnsPerPage)
-        let rows = max(3, state.rowsPerPage)
-        let isFullScreen = (state.displayMode == .fullScreen)
-        let topHeaderHeight: CGFloat = isFullScreen ? 106 : 80
-        let bottomFooterHeight: CGFloat = isFullScreen ? 84 : 64
-        let gridAreaHeight = max(320, containerSize.height - topHeaderHeight - bottomFooterHeight)
-        let horizontalMargin = round(max(48.0, containerSize.width * 0.085))
-        let usableWidth = max(400.0, containerSize.width - horizontalMargin * 2)
-        let cellWidth = usableWidth / CGFloat(cols)
-        let cellHeight = gridAreaHeight / CGFloat(rows)
-        return (cols, rows, topHeaderHeight, horizontalMargin, cellWidth, cellHeight)
+        let m = currentMetrics ?? LaunchpadScreenLayoutMetrics.compute(
+            for: LaunchpadWindowController.shared.currentTargetScreen(),
+            displayMode: state.displayMode,
+            columns: state.columnsPerPage,
+            rows: state.rowsPerPage,
+            hideDock: state.hideDock
+        )
+        let gridOriginX = m.safeLeftInset + m.horizontalMargin
+        let gridOriginY = m.safeTopInset + m.topHeaderHeight
+        return (m.columns, m.rows, gridOriginX, gridOriginY, m.columnSize.width, m.columnSize.height, m.itemSide)
     }
 
     public func mainGridSlotRect(forSlotIndex idx: Int) -> CGRect {
@@ -1108,8 +1490,8 @@ public final class LaunchpadDragSession: ObservableObject {
         let r = idx / m.cols
         let c = idx % m.cols
         return CGRect(
-            x: m.horizontalMargin + CGFloat(c) * m.cellWidth,
-            y: m.topHeaderHeight + CGFloat(r) * m.cellHeight,
+            x: m.gridOriginX + CGFloat(c) * m.cellWidth,
+            y: m.gridOriginY + CGFloat(r) * m.cellHeight,
             width: m.cellWidth,
             height: m.cellHeight
         )
@@ -1117,8 +1499,8 @@ public final class LaunchpadDragSession: ObservableObject {
 
     public func nearestMainGridSlotIndex(at point: CGPoint) -> Int {
         let m = mainGridMetrics()
-        let col = min(max(0, Int(floor((point.x - m.horizontalMargin) / max(1.0, m.cellWidth)))), m.cols - 1)
-        let row = min(max(0, Int(floor((point.y - m.topHeaderHeight) / max(1.0, m.cellHeight)))), m.rows - 1)
+        let col = min(max(0, Int(floor((point.x - m.gridOriginX) / max(1.0, m.cellWidth)))), m.cols - 1)
+        let row = min(max(0, Int(floor((point.y - m.gridOriginY) / max(1.0, m.cellHeight)))), m.rows - 1)
         return row * m.cols + col
     }
 
@@ -1552,17 +1934,21 @@ public final class LaunchpadDragSession: ObservableObject {
             guard hitRect.contains(point) else { continue }
 
             // Replicate `LaunchpadContentView` (`0x100111b4c`–`0x100111bbc`):
-            // Each cell has an inner `96x96` `iconView` centered horizontally in `cellWidth`.
-            // - Center core of `iconView` (`±26pt` horizontally, within icon vertical bounds): `.mergeIntoFolder` (`action = 2`)
+            // Each cell has an inner `itemSide x itemSide` `contentView` centered horizontally in `cellWidth`.
+            // - Center core of `contentView` (`±max(18.0, itemSide * 0.27)` horizontally, within icon vertical bounds): `.mergeIntoFolder` (`action = 2`)
             // - Left of center (`point.x < frame.midX`) outside merge core: `.moveBefore` (`action = 0`)
             // - Right of center (`point.x >= frame.midX`) outside merge core: `.moveAfter` (`action = 1`)
+            let itemSide = currentMetrics?.itemSide ?? 96.0
+            let labelAreaHeight: CGFloat = state.hideNames ? 0.0 : 24.0
+            let totalContentHeight = itemSide + labelAreaHeight
             let dxFromCenter = point.x - frame.midX
-            let iconTopY = frame.minY + max(6.0, (frame.height - 122.0) * 0.5)
-            let iconBottomY = iconTopY + 96.0
+            let iconTopY = frame.minY + max(0.0, floor((frame.height - totalContentHeight) * 0.5))
+            let iconBottomY = iconTopY + itemSide
+            let mergeHalfWidth = max(18.0, itemSide * 0.27)
             let isInsideIconMergeCore = canMergeIntoTarget
-                && abs(dxFromCenter) <= 26.0
-                && point.y >= iconTopY + 10.0
-                && point.y <= iconBottomY - 8.0
+                && abs(dxFromCenter) <= mergeHalfWidth
+                && point.y >= iconTopY + itemSide * 0.10
+                && point.y <= iconBottomY - itemSide * 0.08
 
             if isInsideIconMergeCore {
                 reorderHoverWorkItem?.cancel()
@@ -1788,7 +2174,9 @@ public struct LaunchpadDragPreviewOverlay: View {
     @ObservedObject var dragSession = LaunchpadDragSession.shared
     @ObservedObject var state = AppState.shared
 
-    private let iconDimension: CGFloat = 96.0
+    private var iconDimension: CGFloat {
+        dragSession.currentMetrics?.itemSide ?? 96.0
+    }
 
     public var body: some View {
         let previewItems = Array(dragSession.dragPreviewGroups.prefix(5))
@@ -1830,11 +2218,12 @@ public struct LaunchpadDragPreviewOverlay: View {
 
     @ViewBuilder
     private func dragCardView(for group: LaunchpadGroup, isPrimary: Bool) -> some View {
+        let itemSide = iconDimension
         VStack(spacing: 8) {
             if group.isFolder {
-                let boxSize = trunc(iconDimension * 0.81)
-                let d2 = round(max(4.0, boxSize * 0.26))
-                let cornerRadius = round((iconDimension - boxSize) * 0.5 + d2)
+                // `0x100154454` & `0x100154630`: `folderSide = trunc(itemSide * 0.81)`, `cornerRadius = round(max(4.0, folderSide * 0.26))`
+                let boxSize = trunc(itemSide * 0.81)
+                let cornerRadius = round(max(4.0, boxSize * 0.26))
                 ZStack {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(Color.white.opacity(0.24))
@@ -1846,8 +2235,9 @@ public struct LaunchpadDragPreviewOverlay: View {
                         .shadow(color: .black.opacity(0.38), radius: 12, x: 0, y: 6)
 
                     let previewApps = Array(group.apps.prefix(9))
-                    let miniSpacing: CGFloat = 3.0
-                    let miniSize = floor((boxSize * 0.78 - miniSpacing * 2) / 3.0)
+                    // `0x1002eedd0`: `miniIconSide = folderSide * 0.24`, `miniSpacing = folderSide * 0.024`
+                    let miniSize = boxSize * 0.24
+                    let miniSpacing = boxSize * 0.024
                     LazyVGrid(
                         columns: Array(repeating: GridItem(.fixed(miniSize), spacing: miniSpacing), count: 3),
                         alignment: .leading,
@@ -1866,12 +2256,12 @@ public struct LaunchpadDragPreviewOverlay: View {
                         alignment: .topLeading
                     )
                 }
-                .frame(width: iconDimension, height: iconDimension)
+                .frame(width: itemSide, height: itemSide)
             } else if let app = group.primaryApp {
                 Image(nsImage: AppIconRepository.shared.icon(for: app))
                     .resizable()
                     .interpolation(.high)
-                    .frame(width: iconDimension, height: iconDimension)
+                    .frame(width: itemSide, height: itemSide)
                     .shadow(color: .black.opacity(0.42), radius: 14, x: 0, y: 8)
             }
 
@@ -1881,7 +2271,7 @@ public struct LaunchpadDragPreviewOverlay: View {
                     .foregroundColor(.white)
                     .shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
                     .lineLimit(1)
-                    .frame(width: iconDimension + 16, height: 20)
+                    .frame(width: itemSide + 16, height: 20)
             }
         }
     }
@@ -1897,178 +2287,221 @@ public struct LaunchpadRootView: View {
 
     public var body: some View {
         GeometryReader { geo in
-            let cols = max(4, state.columnsPerPage)
-            let rows = max(3, state.rowsPerPage)
+            let _ = pager.screenLayoutRevision
+            let screen = LaunchpadWindowController.shared.currentTargetScreen()
+            let metrics = LaunchpadScreenLayoutMetrics.compute(
+                for: screen,
+                displayMode: state.displayMode,
+                columns: state.columnsPerPage,
+                rows: state.rowsPerPage,
+                hideDock: state.hideDock
+            )
+            let cols = metrics.columns
+            let rows = metrics.rows
             let pageCount = max(1, appManager.totalPages)
-            let isFullScreen = (state.displayMode == .fullScreen)
-
-            let topHeaderHeight: CGFloat = isFullScreen ? 106 : 80
-            let bottomFooterHeight: CGFloat = isFullScreen ? 84 : 64
-            let gridAreaHeight = max(320, geo.size.height - topHeaderHeight - bottomFooterHeight)
+            let isFullScreen = (metrics.displayMode == .fullScreen)
+            let safeSize = metrics.safeFrame.size
+            let topHeaderHeight = metrics.topHeaderHeight
+            let bottomFooterHeight = metrics.bottomFooterHeight
+            let gridAreaHeight = metrics.gridTotalHeight
 
             ZStack {
-                // 1. Edge-to-Edge Fullscreen Background Layer (No vignette/border gap; opacity-only fade)
-                backgroundLayer(size: geo.size)
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped()
-                    .opacity(pager.transitionOpacity)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        handleBlankAreaTap()
-                    }
+                if !isFullScreen {
+                    // Transparent outer 5% scale headroom area (`ceil(innerSize * 1.05)` from `0x1000195b8`)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            handleBlankAreaTap()
+                        }
+                }
 
-                // 2. Symmetrical Main Foreground Layout (`0.94` scale + `0.001` opacity when folder is open, matching `0x100124dc8`)
-                VStack(spacing: 0) {
-                    // Top Bar: Search Bar strictly centered in ZStack; controls symmetric on right
-                    topBarView(width: geo.size.width, isFullScreen: isFullScreen)
-                        .frame(width: geo.size.width, height: topHeaderHeight)
-
-                    // 3. Grid Content (Animated Horizontal Pager, Dedicated Search Results Grid, or Symmetrical Vertical Scroll)
-                    ZStack {
-                        if appManager.filteredGroups.isEmpty {
-                            emptySearchPlaceholder
-                        } else if !appManager.currentSearchQuery.isEmpty {
-                            searchResultsGridContent(
-                                cols: cols,
-                                rows: rows,
-                                containerWidth: geo.size.width,
-                                gridHeight: gridAreaHeight
-                            )
-                        } else if state.browsingStyle == .paged {
-                            animatedPagedGridContent(
-                                cols: cols,
-                                rows: rows,
-                                pageCount: pageCount,
-                                containerWidth: geo.size.width,
-                                gridHeight: gridAreaHeight
-                            )
-                        } else {
-                            verticalScrollGridContent(
-                                cols: cols,
-                                rows: rows,
-                                containerWidth: geo.size.width,
-                                gridHeight: gridAreaHeight
-                            )
+                // `surfaceView` (`0x100019e18`: fills screen in `.fullScreen`, or `innerSize` with `cornerRadius = 30.0` in `.window`)
+                ZStack(alignment: .topLeading) {
+                    // 1. Background Layer across `surfaceSize` (opacity-only fade in `.fullScreen`, card-clipped in `.window`)
+                    backgroundLayer(size: metrics.surfaceSize)
+                        .frame(width: metrics.surfaceSize.width, height: metrics.surfaceSize.height)
+                        .clipped()
+                        .opacity(pager.transitionOpacity)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            handleBlankAreaTap()
                         }
 
-                        if !appManager.selectedGroupIDs.isEmpty && !dragSession.isDragging {
-                            VStack {
-                                multiSelectToolbar
-                                    .padding(.top, 4)
-                                Spacer()
+                    // 2. Safe-Area Content (`safeFrame` inset by Notch / MenuBar / Dock from `0x10010153c`–`0x1001018e0`)
+                    VStack(spacing: 0) {
+                        // Top Bar (`88.0` in `.fullScreen` with `16.0` top offset and `240x40` search bar; `70.0` in `.window` with `56.0` search header + `14.0` gap)
+                        topBarView(metrics: metrics)
+                            .frame(width: safeSize.width, height: topHeaderHeight)
+
+                        // 3. Grid Content (`columnSize = 114x108` & `itemSide = 74` in `.window`; dynamic `columnSize` & `itemSide` in `.fullScreen`)
+                        ZStack {
+                            if appManager.filteredGroups.isEmpty {
+                                emptySearchPlaceholder
+                            } else if !appManager.currentSearchQuery.isEmpty {
+                                searchResultsGridContent(
+                                    metrics: metrics,
+                                    cols: cols,
+                                    rows: rows,
+                                    containerWidth: safeSize.width,
+                                    gridHeight: gridAreaHeight
+                                )
+                            } else if state.browsingStyle == .paged {
+                                animatedPagedGridContent(
+                                    metrics: metrics,
+                                    cols: cols,
+                                    rows: rows,
+                                    pageCount: pageCount,
+                                    containerWidth: safeSize.width,
+                                    gridHeight: gridAreaHeight
+                                )
+                            } else {
+                                verticalScrollGridContent(
+                                    metrics: metrics,
+                                    cols: cols,
+                                    rows: rows,
+                                    containerWidth: safeSize.width,
+                                    gridHeight: gridAreaHeight
+                                )
+                            }
+
+                            if !appManager.selectedGroupIDs.isEmpty && !dragSession.isDragging {
+                                VStack {
+                                    multiSelectToolbar
+                                        .padding(.top, 4)
+                                    Spacer()
+                                }
                             }
                         }
+                        .frame(width: safeSize.width, height: gridAreaHeight)
+
+                        // 4. Bottom Page Dots (`24.0` height positioned `16.0` above `safeFrame.maxY` at `0x1001023c8`)
+                        bottomBarView(pageCount: pageCount, isFullScreen: isFullScreen)
+                            .frame(width: safeSize.width, height: bottomFooterHeight)
                     }
-                    .frame(width: geo.size.width, height: gridAreaHeight)
-
-                    // 4. Strictly Centered Bottom Page Dots
-                    bottomBarView(pageCount: pageCount)
-                        .frame(width: geo.size.width, height: bottomFooterHeight)
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
-                .scaleEffect((appManager.openedFolderID != nil ? 0.94 : 1.0) * pager.transitionScale, anchor: .center)
-                .opacity((appManager.openedFolderID != nil ? 0.001 : 1.0) * pager.transitionOpacity)
-                .allowsHitTesting(appManager.openedFolderID == nil)
-                .animation(.easeInOut(duration: 0.28), value: appManager.openedFolderID != nil)
-
-                // 5. Rubber-band Marquee Selection Rectangle (`SelectionMarqueeView` at `0x100140000`)
-                if dragSession.isMarqueeSelecting {
-                    let mRect = dragSession.marqueeRect
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.18))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(Color.accentColor.opacity(0.75), lineWidth: 1.2)
-                        )
-                        .frame(width: mRect.width, height: mRect.height)
-                        .position(x: mRect.midX, y: mRect.midY)
-                        .allowsHitTesting(false)
-                        .zIndex(8)
-                }
-
-                // 6. Opened Folder Overlay (`LaunchpadContentView+Folder.swift` `0x10011c578`–`0x100128488`)
-                if let folderID = appManager.openedFolderID,
-                   let folder = appManager.allGroups.first(where: { $0.id == folderID }) {
-                    OpenedFolderOverlayView(
-                        group: folder,
-                        containerSize: geo.size,
-                        gridAreaHeight: gridAreaHeight,
-                        sourceFolderRect: dragSession.folderIconFrames[folderID] ?? dragSession.lastOpenedFolderSourceRect
+                    .frame(width: safeSize.width, height: safeSize.height)
+                    .padding(.top, metrics.safeTopInset)
+                    .padding(.bottom, metrics.safeBottomInset)
+                    .padding(.leading, metrics.safeLeftInset)
+                    .padding(.trailing, metrics.safeRightInset)
+                    .frame(width: metrics.surfaceSize.width, height: metrics.surfaceSize.height, alignment: .topLeading)
+                    .scaleEffect(
+                        (appManager.openedFolderID != nil ? 0.94 : 1.0) * (isFullScreen ? pager.transitionScale : 1.0),
+                        anchor: .center
                     )
-                    .id(folderID)
-                    .zIndex(10)
-                }
+                    .opacity((appManager.openedFolderID != nil ? 0.001 : 1.0) * pager.transitionOpacity)
+                    .allowsHitTesting(appManager.openedFolderID == nil)
+                    .animation(.easeInOut(duration: 0.28), value: appManager.openedFolderID != nil)
 
-                // 7. Floating Drag Preview (`LaunchpadDragPreviewView` `0x100145cf0`)
-                if dragSession.isDragging && !dragSession.dragPreviewGroups.isEmpty {
-                    LaunchpadDragPreviewOverlay()
-                        .zIndex(20)
-                }
-
-                // 7b. Screen-Edge Drag Page-Flip Indicator (`0x10011064c`–`0x1001124e4`)
-                if dragSession.isDragging && dragSession.activeEdgeDirection != 0 {
-                    HStack {
-                        if dragSession.activeEdgeDirection < 0 {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(Color.white.opacity(0.14))
-                                    .frame(width: 36, height: 120)
-                                Image(systemName: "chevron.compact.left")
-                                    .font(.system(size: 28, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.85))
-                            }
-                            .padding(.leading, 10)
-                            .transition(.opacity.combined(with: .scale))
-                        }
-                        Spacer()
-                        if dragSession.activeEdgeDirection > 0 {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(Color.white.opacity(0.14))
-                                    .frame(width: 36, height: 120)
-                                Image(systemName: "chevron.compact.right")
-                                    .font(.system(size: 28, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.85))
-                            }
-                            .padding(.trailing, 10)
-                            .transition(.opacity.combined(with: .scale))
-                        }
-                    }
-                    .allowsHitTesting(false)
-                    .animation(.easeInOut(duration: 0.18), value: dragSession.activeEdgeDirection)
-                    .zIndex(25)
-                }
-
-                // 8. Status Toast (`LaunchpadContentView.showStatusMessage` `0x10010f7c4`)
-                if let toast = appManager.statusToastMessage {
-                    VStack {
-                        Spacer()
-                        Text(toast)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(
-                                Capsule()
-                                    .fill(Color.black.opacity(0.68))
-                                    .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.8))
+                    // 5. Rubber-band Marquee Selection Rectangle (`SelectionMarqueeView` at `0x100140000`)
+                    if dragSession.isMarqueeSelecting {
+                        let mRect = dragSession.marqueeRect
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.18))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(Color.accentColor.opacity(0.75), lineWidth: 1.2)
                             )
-                            .shadow(color: .black.opacity(0.35), radius: 10, x: 0, y: 4)
-                            .padding(.bottom, bottomFooterHeight + 16)
+                            .frame(width: mRect.width, height: mRect.height)
+                            .position(x: mRect.midX, y: mRect.midY)
+                            .allowsHitTesting(false)
+                            .zIndex(8)
                     }
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    .zIndex(30)
+
+                    // 6. Opened Folder Overlay (`LaunchpadContentView+Folder.swift` `0x10011c578`–`0x100128488`)
+                    if let folderID = appManager.openedFolderID,
+                       let folder = appManager.allGroups.first(where: { $0.id == folderID }) {
+                        OpenedFolderOverlayView(
+                            group: folder,
+                            metrics: metrics,
+                            sourceFolderRect: dragSession.folderIconFrames[folderID] ?? dragSession.lastOpenedFolderSourceRect
+                        )
+                        .id(folderID)
+                        .zIndex(10)
+                    }
+
+                    // 7. Floating Drag Preview (`LaunchpadDragPreviewView` `0x100145cf0`)
+                    if dragSession.isDragging && !dragSession.dragPreviewGroups.isEmpty {
+                        LaunchpadDragPreviewOverlay()
+                            .zIndex(20)
+                    }
+
+                    // 7b. Screen-Edge Drag Page-Flip Indicator (`0x10011064c`–`0x1001124e4`)
+                    if dragSession.isDragging && dragSession.activeEdgeDirection != 0 {
+                        HStack {
+                            if dragSession.activeEdgeDirection < 0 {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(Color.white.opacity(0.14))
+                                        .frame(width: 36, height: 120)
+                                    Image(systemName: "chevron.compact.left")
+                                        .font(.system(size: 28, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.85))
+                                }
+                                .padding(.leading, 10)
+                                .transition(.opacity.combined(with: .scale))
+                            }
+                            Spacer()
+                            if dragSession.activeEdgeDirection > 0 {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(Color.white.opacity(0.14))
+                                        .frame(width: 36, height: 120)
+                                    Image(systemName: "chevron.compact.right")
+                                        .font(.system(size: 28, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.85))
+                                }
+                                .padding(.trailing, 10)
+                                .transition(.opacity.combined(with: .scale))
+                            }
+                        }
+                        .frame(width: metrics.surfaceSize.width, height: metrics.surfaceSize.height)
+                        .allowsHitTesting(false)
+                        .animation(.easeInOut(duration: 0.18), value: dragSession.activeEdgeDirection)
+                        .zIndex(25)
+                    }
+
+                    // 8. Status Toast (`LaunchpadContentView.showStatusMessage` `0x10010f7c4`)
+                    if let toast = appManager.statusToastMessage {
+                        VStack {
+                            Spacer()
+                            Text(toast)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.black.opacity(0.68))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.8))
+                                )
+                                .shadow(color: .black.opacity(0.35), radius: 10, x: 0, y: 4)
+                                .padding(.bottom, metrics.safeBottomInset + bottomFooterHeight + 16)
+                        }
+                        .frame(width: metrics.surfaceSize.width, height: metrics.surfaceSize.height)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .zIndex(30)
+                    }
                 }
+                .coordinateSpace(name: "LaunchpadRootSpace")
+                .frame(width: metrics.surfaceSize.width, height: metrics.surfaceSize.height)
+                // `0x100019e18`: `surfaceView` has `cornerRadius = 30.0`, `cornerCurve = .continuous` in `.window` mode
+                .clipShape(RoundedRectangle(cornerRadius: isFullScreen ? 0.0 : 30.0, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: isFullScreen ? 0.0 : 30.0, style: .continuous)
+                        .stroke(Color.white.opacity(isFullScreen ? 0.0 : 0.22), lineWidth: isFullScreen ? 0.0 : 1.0)
+                )
+                .shadow(
+                    color: isFullScreen ? .clear : .black.opacity(0.38 * pager.transitionOpacity),
+                    radius: isFullScreen ? 0 : 28,
+                    x: 0,
+                    y: isFullScreen ? 0 : 14
+                )
+                .scaleEffect(isFullScreen ? 1.0 : pager.transitionScale, anchor: .center)
             }
-            .coordinateSpace(name: "LaunchpadRootSpace")
             .frame(width: geo.size.width, height: geo.size.height)
-            .clipShape(RoundedRectangle(cornerRadius: isFullScreen ? 0 : 24, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: isFullScreen ? 0 : 24, style: .continuous)
-                    .stroke(Color.white.opacity(isFullScreen ? 0 : 0.22), lineWidth: isFullScreen ? 0 : 1)
-            )
-            .onChange(of: geo.size) { _, newSize in
-                dragSession.containerSize = newSize
+            .onChange(of: metrics) { _, newMetrics in
+                dragSession.containerSize = newMetrics.surfaceSize
+                dragSession.currentMetrics = newMetrics
             }
             .onChange(of: pageCount) { _, newPageCount in
                 if state.currentPage >= newPageCount {
@@ -2078,7 +2511,8 @@ public struct LaunchpadRootView: View {
                 }
             }
             .onAppear {
-                dragSession.containerSize = geo.size
+                dragSession.containerSize = metrics.surfaceSize
+                dragSession.currentMetrics = metrics
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                     isSearchFocused = true
                 }
@@ -2136,9 +2570,12 @@ public struct LaunchpadRootView: View {
         .ignoresSafeArea(.all)
     }
 
-    // MARK: - Strictly Symmetrical Top Bar
-    private func topBarView(width: CGFloat, isFullScreen: Bool) -> some View {
-        let horizontalMargin = round(max(48.0, width * 0.085))
+    // MARK: - Top Bar Replicating `LaunchpadContentView` (`0x1001021a8`–`0x100102348`)
+    /// - In `.fullScreen` mode: `searchView` has top offset `16.0` inside `safeFrame`, width `240.0`, height `40.0` (total top header `88.0`).
+    /// - In `.window` mode: `searchView` has top offset `0.0`, height `56.0` across `safeFrame.width`, followed by `14.0` gap before row 0 (`70.0` total).
+    private func topBarView(metrics: LaunchpadScreenLayoutMetrics) -> some View {
+        let isFullScreen = (metrics.displayMode == .fullScreen)
+        let horizontalMargin = max(22.0, metrics.horizontalMargin)
         return ZStack(alignment: .top) {
             // Blank space in top bar dismisses LaunchOS
             Color.white.opacity(0.001)
@@ -2147,13 +2584,12 @@ public struct LaunchpadRootView: View {
                     handleBlankAreaTap()
                 }
 
-            // Controls shifted downwards for notch / top bezel clearance
             VStack(spacing: 0) {
                 Spacer()
-                    .frame(height: isFullScreen ? 48 : 24)
+                    .frame(height: metrics.searchBarTopOffset)
 
                 ZStack {
-                    // Center: Search Input Box at exact horizontal center of screen
+                    // Center: Search Input Box (`240x40` capsule in `.fullScreen`, or centered in `56pt` header in `.window`)
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundColor(.white.opacity(0.75))
@@ -2178,8 +2614,8 @@ public struct LaunchpadRootView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .frame(width: 260, height: 32)
+                    .padding(.horizontal, 14)
+                    .frame(width: 240, height: isFullScreen ? 40 : 36)
                     .background(
                         Capsule()
                             .fill(Color.white.opacity(0.14))
@@ -2262,8 +2698,16 @@ public struct LaunchpadRootView: View {
                     }
                     .padding(.horizontal, horizontalMargin)
                 }
+                .frame(width: metrics.safeFrame.width, height: metrics.searchBarSize.height)
+                .overlay(alignment: .bottom) {
+                    if !isFullScreen {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.10))
+                            .frame(height: 0.5)
+                    }
+                }
 
-                Spacer()
+                Spacer(minLength: 0)
             }
         }
     }
@@ -2315,6 +2759,7 @@ public struct LaunchpadRootView: View {
 
     // MARK: - Animated Horizontal Sliding Pager with Symmetric Fixed Matrix
     private func animatedPagedGridContent(
+        metrics: LaunchpadScreenLayoutMetrics,
         cols: Int,
         rows: Int,
         pageCount: Int,
@@ -2322,10 +2767,10 @@ public struct LaunchpadRootView: View {
         gridHeight: CGFloat
     ) -> some View {
         let safePage = min(max(0, state.currentPage), pageCount - 1)
-        let horizontalMargin = round(max(48.0, containerWidth * 0.085))
-        let usableWidth = max(400.0, containerWidth - horizontalMargin * 2)
-        let cellWidth = usableWidth / CGFloat(cols)
-        let cellHeight = gridHeight / CGFloat(rows)
+        let horizontalMargin = metrics.horizontalMargin
+        let cellWidth = metrics.columnSize.width
+        let cellHeight = metrics.columnSize.height
+        let itemSide = metrics.itemSide
 
         return HStack(spacing: 0) {
             ForEach(0..<pageCount, id: \.self) { pageIndex in
@@ -2336,6 +2781,7 @@ public struct LaunchpadRootView: View {
                     rows: rows,
                     cellWidth: cellWidth,
                     cellHeight: cellHeight,
+                    itemSide: itemSide,
                     horizontalMargin: horizontalMargin
                 )
                 .frame(width: containerWidth, height: gridHeight)
@@ -2399,6 +2845,7 @@ public struct LaunchpadRootView: View {
         rows: Int,
         cellWidth: CGFloat,
         cellHeight: CGFloat,
+        itemSide: CGFloat,
         horizontalMargin: CGFloat
     ) -> some View {
         let gridWidth = cellWidth * CGFloat(cols)
@@ -2437,7 +2884,11 @@ public struct LaunchpadRootView: View {
                                 handleBlankAreaTap()
                             }
 
-                        gridCell(for: group)
+                        gridCell(
+                            for: group,
+                            itemSide: itemSide,
+                            cellSize: CGSize(width: cellWidth, height: cellHeight)
+                        )
                     }
                     .frame(width: cellWidth, height: cellHeight)
                     .position(x: centerX, y: centerY)
@@ -2451,15 +2902,16 @@ public struct LaunchpadRootView: View {
 
     // MARK: - Search Results Dedicated Grid View (Native LaunchOS Symmetrical Layout)
     private func searchResultsGridContent(
+        metrics: LaunchpadScreenLayoutMetrics,
         cols: Int,
         rows: Int,
         containerWidth: CGFloat,
         gridHeight: CGFloat
     ) -> some View {
-        let horizontalMargin = round(max(48.0, containerWidth * 0.085))
-        let usableWidth = max(400.0, containerWidth - horizontalMargin * 2)
-        let cellWidth = usableWidth / CGFloat(cols)
-        let cellHeight = gridHeight / CGFloat(rows)
+        let horizontalMargin = metrics.horizontalMargin
+        let cellWidth = metrics.columnSize.width
+        let cellHeight = metrics.columnSize.height
+        let itemSide = metrics.itemSide
         let allItems = appManager.filteredGroups
         let totalRows = Int(ceil(Double(allItems.count) / Double(cols)))
         let needsScroll = totalRows > rows
@@ -2486,7 +2938,11 @@ public struct LaunchpadRootView: View {
                                         }
 
                                     if idx < allItems.count {
-                                        gridCell(for: allItems[idx])
+                                        gridCell(
+                                            for: allItems[idx],
+                                            itemSide: itemSide,
+                                            cellSize: CGSize(width: cellWidth, height: cellHeight)
+                                        )
                                     }
                                 }
                                 .frame(width: cellWidth, height: cellHeight)
@@ -2505,15 +2961,17 @@ public struct LaunchpadRootView: View {
 
     // MARK: - Vertical Scroll Grid Content (Symmetrical Margins)
     private func verticalScrollGridContent(
+        metrics: LaunchpadScreenLayoutMetrics,
         cols: Int,
         rows: Int,
         containerWidth: CGFloat,
         gridHeight: CGFloat
     ) -> some View {
-        let horizontalMargin = round(max(48.0, containerWidth * 0.085))
-        let usableWidth = max(400.0, containerWidth - horizontalMargin * 2)
-        let cellWidth = usableWidth / CGFloat(cols)
-        let cellHeight = gridHeight / CGFloat(rows)
+        let horizontalMargin = metrics.horizontalMargin
+        let usableWidth = metrics.gridTotalWidth
+        let cellWidth = metrics.columnSize.width
+        let cellHeight = metrics.columnSize.height
+        let itemSide = metrics.itemSide
         let allItems = appManager.filteredGroups
         let totalRows = max(1, Int(ceil(Double(allItems.count) / Double(cols))))
         let contentHeight = CGFloat(totalRows) * cellHeight
@@ -2541,7 +2999,11 @@ public struct LaunchpadRootView: View {
                                     handleBlankAreaTap()
                                 }
 
-                            gridCell(for: group)
+                            gridCell(
+                                for: group,
+                                itemSide: itemSide,
+                                cellSize: CGSize(width: cellWidth, height: cellHeight)
+                            )
                         }
                         .frame(width: cellWidth, height: cellHeight)
                         .position(x: centerX, y: centerY)
@@ -2559,11 +3021,13 @@ public struct LaunchpadRootView: View {
 
     // MARK: - Individual Grid Cell (Single App Group or Folder Group)
     @ViewBuilder
-    private func gridCell(for group: LaunchpadGroup) -> some View {
+    private func gridCell(for group: LaunchpadGroup, itemSide: CGFloat, cellSize: CGSize) -> some View {
         Group {
             if group.isFolder {
                 LaunchpadFolderCellView(
                     group: group,
+                    iconDimension: itemSide,
+                    cellSize: cellSize,
                     isMergeTarget: dragSession.mergeTargetGroupID == group.id,
                     incomingDropApp: dragSession.mergeTargetGroupID == group.id ? dragSession.incomingDropApp : nil
                 )
@@ -2571,6 +3035,8 @@ public struct LaunchpadRootView: View {
                 LaunchpadAppCellView(
                     group: group,
                     app: app,
+                    iconDimension: itemSide,
+                    cellSize: cellSize,
                     isMergeTarget: dragSession.mergeTargetGroupID == group.id
                 )
             }
@@ -2649,10 +3115,10 @@ public struct LaunchpadRootView: View {
         }
     }
 
-    // MARK: - Bottom Page Indicator Dots
+    // MARK: - Bottom Page Indicator Dots (`0x1001023c8`: `safeFrame.minY + 16.0`, height `24.0`, centered at `safeFrame.midX`)
     @ViewBuilder
-    private func bottomBarView(pageCount: Int) -> some View {
-        ZStack {
+    private func bottomBarView(pageCount: Int, isFullScreen: Bool) -> some View {
+        ZStack(alignment: .bottom) {
             // Blank space in bottom bar dismisses LaunchOS
             Color.white.opacity(0.001)
                 .contentShape(Rectangle())
@@ -2686,8 +3152,9 @@ public struct LaunchpadRootView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .frame(height: 24)
                 .background(Capsule().fill(Color.black.opacity(0.22)))
+                .padding(.bottom, isFullScreen ? 16.0 : 10.0)
             }
         }
     }
@@ -2703,6 +3170,8 @@ public struct LaunchpadRootView: View {
 public struct LaunchpadAppCellView: View {
     public let group: LaunchpadGroup
     public let app: LaunchpadApp
+    public var iconDimension: CGFloat = 96.0
+    public var cellSize: CGSize = CGSize(width: 140.0, height: 136.0)
     public var isMergeTarget: Bool = false
 
     @ObservedObject var state = AppState.shared
@@ -2711,8 +3180,6 @@ public struct LaunchpadAppCellView: View {
     @LocalState private var isHovered: Bool = false
     @LocalState private var editedTitle: String = ""
     @FocusState private var isTitleFocused: Bool
-
-    private let iconDimension: CGFloat = 96.0
 
     private var isSelected: Bool {
         appManager.selectedGroupIDs.contains(group.id)
@@ -2730,11 +3197,12 @@ public struct LaunchpadAppCellView: View {
         appManager.inlineRenamingGroupID == group.id
     }
 
-    /// Observed at `0x1000f6c5c`: `d1 = trunc(minSide * 0.80)`, `d2 = round(max(4.0, d1 * 0.26))`, `r = round((minSide - d1) * 0.5 + d2)`
+    /// Observed at `0x1000f6c5c`: `folderSide = trunc(minSide * 0.81)`, `baseRadius = round(max(4.0, folderSide * 0.26))`,
+    /// `mergeRingCornerRadius = round((minSide - folderSide) * 0.5 + baseRadius)`
     private var mergeCornerRadius: CGFloat {
-        let d1 = trunc(iconDimension * 0.80)
-        let d2 = round(max(4.0, d1 * 0.26))
-        return round((iconDimension - d1) * 0.5 + d2)
+        let folderSide = trunc(iconDimension * 0.81)
+        let baseRadius = round(max(4.0, folderSide * 0.26))
+        return round((iconDimension - folderSide) * 0.5 + baseRadius)
     }
 
     /// Observed at `0x1000f9a18`: `d9 = min(24.0, max(12.0, floor(minSide * 0.24)))`
@@ -2742,8 +3210,13 @@ public struct LaunchpadAppCellView: View {
         min(24.0, max(12.0, floor(iconDimension * 0.24)))
     }
 
+    /// Observed at `0x10015b42c` (`LaunchpadGroupView.layout`): `titleWidth = max(0.0, bounds.width - 12.0)`
+    private var titleLabelWidth: CGFloat {
+        max(iconDimension + 6.0, cellSize.width - 12.0)
+    }
+
     public var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 4) {
             ZStack(alignment: .topLeading) {
                 // `mergeView` (`0x1000f92b0`: `merge.opacity.in` / `merge.opacity.out` when hovering center merge zone)
                 RoundedRectangle(cornerRadius: mergeCornerRadius, style: .continuous)
@@ -2811,7 +3284,7 @@ public struct LaunchpadAppCellView: View {
                 value: appManager.isUninstallJiggleMode
             )
 
-            if !state.hideNames {
+            if !state.hideNames || isRenamingInline {
                 if isRenamingInline {
                     TextField("应用名称", text: $editedTitle)
                         .textFieldStyle(.plain)
@@ -2828,7 +3301,7 @@ public struct LaunchpadAppCellView: View {
                                         .stroke(Color.accentColor.opacity(0.85), lineWidth: 1)
                                 )
                         )
-                        .frame(width: iconDimension + 16, height: 22)
+                        .frame(width: titleLabelWidth, height: 20)
                         .focused($isTitleFocused)
                         .onSubmit {
                             commitInlineRename()
@@ -2841,12 +3314,12 @@ public struct LaunchpadAppCellView: View {
                         }
                 } else {
                     Text(app.displayName)
-                        .font(.system(size: 13.5, weight: isSearchSelected ? .semibold : .medium))
+                        .font(.system(size: 13.0, weight: isSearchSelected ? .semibold : .medium))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .padding(.horizontal, isSearchSelected ? 10 : 0)
-                        .padding(.vertical, isSearchSelected ? 3 : 0)
+                        .padding(.vertical, isSearchSelected ? 2 : 0)
                         .background(
                             Group {
                                 if isSearchSelected {
@@ -2860,11 +3333,11 @@ public struct LaunchpadAppCellView: View {
                             }
                         )
                         .shadow(color: isSearchSelected ? .clear : .black.opacity(0.65), radius: 2, x: 0, y: 1)
-                        .frame(width: iconDimension + 16, height: 22, alignment: .center)
+                        .frame(width: titleLabelWidth, height: 20, alignment: .center)
                 }
             }
         }
-        .frame(width: iconDimension + 16)
+        .frame(width: titleLabelWidth)
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.15)) {
@@ -3032,13 +3505,17 @@ public struct LaunchpadAppCellView: View {
 }
 
 /// Replicates `LaunchpadFolderView` (`0x100153b98`–`0x1001599c0`) & `LaunchpadGroupView`:
-/// - `layout` (`0x100154454`): `minSide = 96`, `d0 = trunc(minSide * 0.81) = 77`, `d2 = round(max(4.0, d0 * 0.26)) = 20`.
+/// - `layout` (`0x100154454`): `minSide = min(bounds.width, bounds.height)` (`iconDimension`), `d0 = trunc(minSide * 0.81)`, `d2 = round(max(4.0, d0 * 0.26))`.
+/// - `FolderPreviewGridView.layout` (`0x100154630`, vector constant `(0.24, 0.024)` at `0x1002eedd0`):
+///   `miniSize = boxSize * 0.24`, `miniSpacing = boxSize * 0.024`, `gridSide = miniSize * 3 + miniSpacing * 2`, centered at `(boxSize - gridSide) * 0.5`.
 /// - `folderMergeScale` (`0x100153cac`–`0x100153f80`): Scales `glassView` to `1.24x` (`0x3ff3d70a3d70a3d7`) over `0.18s` when `isMergeTarget == true`.
 /// - Live 3x3 Preview Grid (`0x100154630`–`0x100154ad4`): Displays up to 9 icons; when `incomingDropApp` is non-nil (`incomingDropAppID` at `0x100154860`),
 ///   previews the incoming app icon live in the 9th slot of the 3x3 grid!
 /// - Context Menu (`0x100156808`): `Open`, `Rename` (in-place editor), `Move to` (`Page N` / `New Page`), `Ungroup` (`0x1001429c0`).
 public struct LaunchpadFolderCellView: View {
     public let group: LaunchpadGroup
+    public var iconDimension: CGFloat = 96.0
+    public var cellSize: CGSize = CGSize(width: 140.0, height: 136.0)
     public var isMergeTarget: Bool = false
     public var incomingDropApp: LaunchpadApp? = nil
 
@@ -3049,9 +3526,13 @@ public struct LaunchpadFolderCellView: View {
     @LocalState private var editedTitle: String = ""
     @FocusState private var isTitleFocused: Bool
 
-    private let iconDimension: CGFloat = 96.0
     /// Observed at `0x100154454`: `d0 = trunc(minSide * 0.81)`
     private var folderBoxDimension: CGFloat { trunc(iconDimension * 0.81) }
+
+    /// Observed at `0x10015b42c`: `titleWidth = max(iconDimension + 6.0, cellSize.width - 12.0)`
+    private var titleLabelWidth: CGFloat {
+        max(iconDimension + 6.0, cellSize.width - 12.0)
+    }
 
     private var isSelected: Bool {
         appManager.selectedGroupIDs.contains(group.id)
@@ -3081,7 +3562,7 @@ public struct LaunchpadFolderCellView: View {
     public var body: some View {
         let boxSize = folderBoxDimension
         let boxCornerRadius = round(max(4.0, boxSize * 0.26))
-        VStack(spacing: 8) {
+        VStack(spacing: 4) {
             ZStack {
                 if isSelected {
                     RoundedRectangle(cornerRadius: boxCornerRadius + 4, style: .continuous)
@@ -3105,10 +3586,10 @@ public struct LaunchpadFolderCellView: View {
                     .animation(.easeInOut(duration: 0.18), value: isMergeTarget)
                     .shadow(color: .black.opacity(0.28), radius: isHovered ? 10 : 5, x: 0, y: 4)
 
-                // `contentView` (`FolderPreviewGridView`, `#0x170`): 3x3 icon preview grid
+                // `contentView` (`FolderPreviewGridView`, `#0x170`): 3x3 icon preview grid (`0x100154630`, `(0.24, 0.024)` at `0x1002eedd0`)
                 let currentPreviewApps = previewApps
-                let miniSpacing: CGFloat = 3.0
-                let miniSize = floor((boxSize * 0.78 - miniSpacing * 2) / 3.0)
+                let miniSize = boxSize * 0.24
+                let miniSpacing = boxSize * 0.024
                 LazyVGrid(
                     columns: Array(repeating: GridItem(.fixed(miniSize), spacing: miniSpacing), count: 3),
                     alignment: .leading,
@@ -3158,7 +3639,7 @@ public struct LaunchpadFolderCellView: View {
                                         .stroke(Color.accentColor.opacity(0.85), lineWidth: 1)
                                 )
                         )
-                        .frame(width: iconDimension + 16, height: 22)
+                        .frame(width: titleLabelWidth, height: 22)
                         .focused($isTitleFocused)
                         .onSubmit {
                             commitInlineRename()
@@ -3175,11 +3656,11 @@ public struct LaunchpadFolderCellView: View {
                         .foregroundColor(.white)
                         .shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
                         .lineLimit(1)
-                        .frame(width: iconDimension + 6, height: 18, alignment: .center)
+                        .frame(width: titleLabelWidth, height: 18, alignment: .center)
                 }
             }
         }
-        .frame(width: iconDimension + 6)
+        .frame(width: titleLabelWidth)
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.15)) {
@@ -3305,12 +3786,13 @@ public struct OpenedFolderGlassRepresentable: NSViewRepresentable {
 /// - `openedFolderBackdropView` (`#0x9c8`): full-screen clickable backdrop (`black.opacity(0.20)` in full-screen, `.clear` in window mode)
 /// - `openedFolderTitleLabel` (`#0x9e8`): placed **28.0 pt ABOVE** the folder glass card (`15.0 pt` in window mode), centered horizontally, `.largeTitle` (`26pt .regular`), click-to-edit in-place via `openedFolderTitleEditorView` (`#0x9f8`)
 /// - `openedFolderBackButton` (`#0x9f0`): `32×32` button with `"chevron.left"` (`17pt .regular`) at `cardMinX + 16`, visible in window mode
-/// - `openedFolderClipView` / `openedFolderBlurView` (`#0x9d0` / `#0x9d8`): `NSGlassEffectView` card sized to `cols * cellWidth` wide and `visibleRows * cellHeight + 2 * vPad` tall (`visibleRows = max(1, min(totalRows, maxRows))`), cornerRadius `max(16.0, min(cellWidth, cellHeight) * 0.24)` (`30.0` in window mode)
+/// - `openedFolderClipView` / `openedFolderBlurView` (`#0x9d0` / `#0x9d8`):
+///   - Full-screen mode (`0x100120de8`, `0x10011f56c`, `0x10011f6d4`): `NSGlassEffectView` card sized to `cols * cellWidth` wide and `visibleRows * cellHeight + 2 * vPad` tall (`visibleRows = max(1, min(totalRows, maxRows))`), cornerRadius `max(16.0, min(cellWidth, cellHeight) * 0.24)`
+///   - Window mode (`0x100120b58` & `0x10011f4a4`): `cardWidth = max(200.0, safeFrame.width - 8.0)`, `cardHeight = max(200.0, safeFrame.height - 56.0 - 4.0)`, cornerRadius `30.0`
 /// - `0.28s` `.easeInEaseOut` hero morph (`0x10011e950`–`0x100126a14`) from/to the clicked folder cell's exact frame (`sourceFolderRect`)
 public struct OpenedFolderOverlayView: View {
     public let group: LaunchpadGroup
-    public let containerSize: CGSize
-    public let gridAreaHeight: CGFloat
+    public let metrics: LaunchpadScreenLayoutMetrics
     public var sourceFolderRect: CGRect? = nil
 
     @ObservedObject var state = AppState.shared
@@ -3322,15 +3804,14 @@ public struct OpenedFolderOverlayView: View {
     @FocusState private var isTitleFieldFocused: Bool
 
     public var body: some View {
-        let isWindowMode = (state.displayMode == .window)
-        let cols = max(1, state.columnsPerPage)
-        let maxRows = max(1, state.rowsPerPage)
-
-        // Exact cellSize matching main Launchpad grid
-        let horizontalMargin = round(max(48.0, containerSize.width * 0.085))
-        let usableWidth = max(400.0, containerSize.width - horizontalMargin * 2)
-        let cellWidth = usableWidth / CGFloat(cols)
-        let cellHeight = gridAreaHeight / CGFloat(maxRows)
+        let isWindowMode = (metrics.displayMode == .window)
+        let containerSize = metrics.surfaceSize
+        let safeFrame = metrics.safeFrame
+        let cols = metrics.columns
+        let maxRows = metrics.rows
+        let cellWidth = metrics.columnSize.width
+        let cellHeight = metrics.columnSize.height
+        let itemSide = metrics.itemSide
 
         // `0x10012013c` & `0x1001202a4`: totalRows and visibleRows
         let totalRows = max(1, Int(ceil(Double(group.apps.count) / Double(cols))))
@@ -3339,16 +3820,18 @@ public struct OpenedFolderOverlayView: View {
         // `0x100121860`: vPad = min(6.0, round(cellHeight * 0.12))
         let vPad = min(6.0, round(cellHeight * 0.12))
 
-        // `0x10012170c`–`0x100121998`: Folder card dimensions
+        // `0x100120b58`–`0x100121998`: Folder card dimensions
         let cardWidth: CGFloat = isWindowMode
-            ? max(320.0, containerSize.width - 8.0)
+            ? max(200.0, safeFrame.width - 8.0)
             : (cellWidth * CGFloat(cols))
+        let cardHeight: CGFloat = isWindowMode
+            ? max(200.0, safeFrame.height - 56.0 - 4.0)
+            : (cellHeight * CGFloat(visibleRows) + vPad * 2.0)
         let scrollHeight: CGFloat = isWindowMode
-            ? max(200.0, gridAreaHeight - 4.0 - vPad * 2.0)
+            ? max(100.0, cardHeight - vPad * 2.0)
             : (cellHeight * CGFloat(visibleRows))
-        let cardHeight: CGFloat = scrollHeight + vPad * 2.0
 
-        // `0x100120074`: cornerRadius = isWindowMode ? 30.0 : max(16.0, min(cellWidth, cellHeight) * 0.24)
+        // `0x10011f4a4` & `0x10011f6d4`: cornerRadius = isWindowMode ? 30.0 : max(16.0, min(cellWidth, cellHeight) * 0.24)
         let cardCornerRadius: CGFloat = isWindowMode
             ? 30.0
             : max(16.0, min(cellWidth, cellHeight) * 0.24)
@@ -3362,11 +3845,12 @@ public struct OpenedFolderOverlayView: View {
             : group.name
 
         // Hero morph interpolation (`0x10011e950`–`0x100126a14`: `0.28s` `.easeInEaseOut` from folder icon rect)
+        let defaultBoxSide = trunc(itemSide * 0.81)
         let srcRect = sourceFolderRect ?? CGRect(
-            x: containerSize.width * 0.5 - 38.0,
-            y: containerSize.height * 0.5 - 38.0,
-            width: 77.0,
-            height: 77.0
+            x: containerSize.width * 0.5 - defaultBoxSide * 0.5,
+            y: containerSize.height * 0.5 - defaultBoxSide * 0.5,
+            width: defaultBoxSide,
+            height: defaultBoxSide
         )
         let startOffsetX = srcRect.midX - containerSize.width * 0.5
         let startOffsetY = srcRect.midY - containerSize.height * 0.5
@@ -3517,7 +4001,9 @@ public struct OpenedFolderOverlayView: View {
 
                                     LaunchpadFolderInnerAppCellView(
                                         folderGroup: group,
-                                        app: app
+                                        app: app,
+                                        iconDimension: itemSide,
+                                        cellSize: metrics.columnSize
                                     )
                                 }
                                 .frame(width: cellWidth, height: cellHeight)
@@ -3581,6 +4067,8 @@ public struct OpenedFolderOverlayView: View {
 public struct LaunchpadFolderInnerAppCellView: View {
     public let folderGroup: LaunchpadGroup
     public let app: LaunchpadApp
+    public var iconDimension: CGFloat = 96.0
+    public var cellSize: CGSize = CGSize(width: 140.0, height: 136.0)
 
     @ObservedObject var state = AppState.shared
     @ObservedObject var appManager = ApplicationManager.shared
@@ -3588,8 +4076,6 @@ public struct LaunchpadFolderInnerAppCellView: View {
     @LocalState private var isHovered: Bool = false
     @LocalState private var editedTitle: String = ""
     @FocusState private var isTitleFocused: Bool
-
-    private let iconDimension: CGFloat = 96.0
 
     private var isPressed: Bool {
         dragSession.pressedItemID == app.id
@@ -3599,12 +4085,18 @@ public struct LaunchpadFolderInnerAppCellView: View {
         appManager.inlineRenamingFolderAppID == app.id
     }
 
+    /// Observed at `0x1000f9a18`: `uninstallButtonSize = min(24.0, max(12.0, floor(iconDimension * 0.24)))`
     private var uninstallButtonSize: CGFloat {
         min(24.0, max(12.0, floor(iconDimension * 0.24)))
     }
 
+    /// Observed at `0x10015b42c`: `titleWidth = max(iconDimension + 6.0, cellSize.width - 12.0)`
+    private var titleLabelWidth: CGFloat {
+        max(iconDimension + 6.0, cellSize.width - 12.0)
+    }
+
     public var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 4) {
             ZStack(alignment: .topLeading) {
                 Image(nsImage: AppIconRepository.shared.icon(for: app))
                     .resizable()
@@ -3660,7 +4152,7 @@ public struct LaunchpadFolderInnerAppCellView: View {
                                         .stroke(Color.accentColor.opacity(0.85), lineWidth: 1)
                                 )
                         )
-                        .frame(width: iconDimension + 16, height: 22)
+                        .frame(width: titleLabelWidth, height: 22)
                         .focused($isTitleFocused)
                         .onSubmit {
                             commitInlineRename()
@@ -3678,11 +4170,11 @@ public struct LaunchpadFolderInnerAppCellView: View {
                         .shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(width: iconDimension + 6, height: 18, alignment: .center)
+                        .frame(width: titleLabelWidth, height: 18, alignment: .center)
                 }
             }
         }
-        .frame(width: iconDimension + 6)
+        .frame(width: titleLabelWidth)
         .opacity(dragSession.isFolderAppHiddenAsPlaceholder(app.id) ? 0.0 : 1.0)
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .background(

@@ -288,6 +288,7 @@ public final class AppState: ObservableObject {
         didSet {
             defaults.set(showDockIcon, forKey: "showDockIcon")
             applyActivationPolicy()
+            syncDockPersistentTile(showDockIcon)
         }
     }
 
@@ -446,7 +447,19 @@ public final class AppState: ObservableObject {
 
     public func applyActivationPolicy() {
         DispatchQueue.main.async {
-            NSApp?.setActivationPolicy(self.showDockIcon ? .regular : .accessory)
+            // Original LaunchOS sets LSUIElement = true in Info.plist and never switches to .regular,
+            // preventing macOS Dock from drawing the running indicator dot underneath the Launchpad icon.
+            NSApp?.setActivationPolicy(.accessory)
+        }
+    }
+
+    private func syncDockPersistentTile(_ showInDock: Bool) {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension.lowercased() == "app" else { return }
+        if showInDock {
+            ApplicationManager.addAppURLToDock(bundleURL)
+        } else {
+            ApplicationManager.removeAppURLFromDock(bundleURL)
         }
     }
 

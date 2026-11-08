@@ -21,9 +21,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/LaunchOS"
 chmod +x "$MACOS_DIR/LaunchOS"
 
-# Copy non-code icon/sound assets if original app is present for visual fidelity
+# Copy non-code sound assets if original app is present (skip Assets.car so its embedded AppIcon does not override Launchpad-Light.icns)
 if [ -d "/Applications/LaunchOS.app/Contents/Resources" ]; then
-    for asset in Assets.car Glass.ogg; do
+    for asset in Glass.ogg; do
         if [ -f "/Applications/LaunchOS.app/Contents/Resources/$asset" ]; then
             cp "/Applications/LaunchOS.app/Contents/Resources/$asset" "$RESOURCES_DIR/"
         fi
@@ -50,9 +50,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <key>CFBundleExecutable</key>
     <string>LaunchOS</string>
     <key>CFBundleIconFile</key>
-    <string>AppIcon</string>
-    <key>CFBundleIconName</key>
-    <string>AppIcon</string>
+    <string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key>
     <string>app.launchos.replica</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -71,6 +69,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
     <string>14.0</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticTermination</key>
@@ -109,5 +109,7 @@ EOF
 
 echo "==> [4/4] Signing $APP_BUNDLE (ad-hoc)..."
 codesign --force --deep --sign - "$APP_BUNDLE"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" 2>/dev/null || true
+touch "$APP_BUNDLE"
 
 echo "==> Done! Built app bundle: $APP_BUNDLE"
