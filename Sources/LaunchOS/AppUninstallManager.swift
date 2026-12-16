@@ -49,14 +49,17 @@ public struct UninstallItem: Identifiable, Hashable {
     public let path: String
     public let category: UninstallCategory
     public let sizeBytes: Int64
+    public let confidence: UninstallMatchConfidence
     public var isSelected: Bool
 
-    public init(path: String, category: UninstallCategory, sizeBytes: Int64, isSelected: Bool = true) {
+    public init(path: String, category: UninstallCategory, sizeBytes: Int64,
+                isSelected: Bool? = nil, confidence: UninstallMatchConfidence = .nameOnly) {
         self.id = UUID()
         self.path = path
         self.category = category
         self.sizeBytes = sizeBytes
-        self.isSelected = isSelected
+        self.confidence = confidence
+        self.isSelected = isSelected ?? confidence.selectedByDefault
     }
 
     public var displayName: String {
@@ -72,14 +75,36 @@ public struct UninstallItem: Identifiable, Hashable {
 public final class AppUninstallManager: ObservableObject {
     public static let shared = AppUninstallManager()
 
-    @Published public var targetApp: LaunchpadApp?
+    @Published public private(set) var targetApp: LaunchpadApp?
     @Published public var items: [UninstallItem] = []
-    @Published public var isScanning: Bool = false
+    @Published public private(set) var isScanning: Bool = false
+    @Published public private(set) var isUninstalling: Bool = false
     @Published public var errorMessage: String?
 
-    private let fm = FileManager.default
+    private var scanToken = UninstallScanToken()
+    private var completedScanID: UUID?
+    private let scanner: (LaunchpadApp) -> [UninstallItem]
+    private let fileOperations: UninstallFileOperations
+    private let removeRecord: (LaunchpadApp) -> Void
+    private let prepareApplicationRemoval: (LaunchpadApp) -> Bool
 
-    private init() {}
+    init(scanner: @escaping (LaunchpadApp) -> [UninstallItem] = AppUninstallManager.scanItems,
+         fileOperations: UninstallFileOperations = .live,
+         removeRecord: @escaping (LaunchpadApp) -> Void = { ApplicationManager.shared.removeAppRecord($0) },
+         prepareApplicationRemoval: @escaping (LaunchpadApp) -> Bool = { app in
+             let running = NSWorkspace.shared.runningApplications.filter {
+                 $0.bundleURL?.standardizedFileURL == app.url.standardizedFileURL && !$0.isTerminated
+             }
+             // A termination request is asynchronous. Do not remove files while the app is still running,
+             // and never force-terminate a process with potentially unsaved work.
+             for process in running { _ = process.terminate() }
+             return running.isEmpty
+         }) {
+        self.scanner = scanner
+        self.fileOperations = fileOperations
+        self.removeRecord = removeRecord
+        self.prepareApplicationRemoval = prepareApplicationRemoval
+    }
 
     public var totalSelectedBytes: Int64 {
         items.filter(\.isSelected).reduce(0) { $0 + $1.sizeBytes }
@@ -90,143 +115,152 @@ public final class AppUninstallManager: ObservableObject {
     }
 
     public func scanRelatedFiles(for app: LaunchpadApp) {
+        guard !isUninstalling else { return }
+        let requestID = scanToken.begin(applicationID: app.id)
+        completedScanID = nil
         targetApp = app
         isScanning = true
         errorMessage = nil
         items = []
 
-        let appPath = app.url.path
-        let bundleId = app.bundleId.lowercased()
-        let appName = app.name.lowercased()
-        let rawBundleName = app.bundleName.lowercased()
-
+        let scanner = self.scanner
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            var found: [UninstallItem] = []
-            var seenPaths = Set<String>()
-
-            func addPath(_ path: String, category: UninstallCategory) {
-                let standardized = (path as NSString).standardizingPath
-                guard !seenPaths.contains(standardized), self.fm.fileExists(atPath: standardized) else { return }
-                seenPaths.insert(standardized)
-                let size = self.calculateDirectorySize(standardized)
-                found.append(UninstallItem(path: standardized, category: category, sizeBytes: size, isSelected: true))
-            }
-
-            // 1. Main Application Bundle
-            addPath(appPath, category: .application)
-
-            // 2. Scan ~/Library and /Library directories discovered in binary __cstring
-            let homeLib = (NSHomeDirectory() as NSString).appendingPathComponent("Library")
-            let sysLib = "/Library"
-
-            let searchSpec: [(String, UninstallCategory)] = [
-                ("Application Support", .support),
-                ("Caches", .caches),
-                ("Preferences", .preferences),
-                ("Preferences/ByHost", .preferences),
-                ("Containers", .containers),
-                ("Group Containers", .containers),
-                ("HTTPStorages", .caches),
-                ("Saved Application State", .savedState),
-                ("Logs", .logs),
-                ("Logs/DiagnosticReports", .logs),
-                ("CrashReporter", .logs),
-                ("WebKit", .other),
-                ("Application Scripts", .other),
-                ("LaunchAgents", .launchAgents),
-                ("LaunchDaemons", .launchAgents)
-            ]
-
-            let tokens = [bundleId, appName, rawBundleName].filter { $0.count >= 3 }
-
-            for root in [homeLib, sysLib] {
-                for (subDir, category) in searchSpec {
-                    let dirPath = (root as NSString).appendingPathComponent(subDir)
-                    guard let entries = try? self.fm.contentsOfDirectory(atPath: dirPath) else { continue }
-                    for entry in entries {
-                        let lower = entry.lowercased()
-                        let matched = tokens.contains { token in
-                            guard !token.isEmpty else { return false }
-                            return lower == token
-                                || lower.hasPrefix(token + ".")
-                                || lower.contains(bundleId)
-                                || (!rawBundleName.isEmpty && lower == rawBundleName)
-                        }
-                        if matched {
-                            let fullPath = (dirPath as NSString).appendingPathComponent(entry)
-                            addPath(fullPath, category: category)
-                        }
-                    }
-                }
-            }
-
+            let found = scanner(app)
             DispatchQueue.main.async {
+                guard let self = self,
+                      self.scanToken.accepts(requestID, applicationID: app.id),
+                      self.targetApp?.id == app.id,
+                      self.targetApp?.url == app.url else { return }
                 self.items = found.sorted {
-                    if $0.category == $1.category {
-                        return $0.sizeBytes > $1.sizeBytes
-                    }
+                    if $0.category == $1.category { return $0.sizeBytes > $1.sizeBytes }
                     return $0.category.rawValue < $1.category.rawValue
                 }
+                self.completedScanID = requestID
                 self.isScanning = false
             }
         }
     }
 
+    public func cancelScan() {
+        scanToken.cancel()
+        completedScanID = nil
+        isScanning = false
+        if !isUninstalling {
+            targetApp = nil
+            items = []
+        }
+    }
+
+    private static func scanItems(for app: LaunchpadApp) -> [UninstallItem] {
+        let fm = FileManager.default
+        let appPath = app.url.path
+        let bundleId = app.bundleId.lowercased()
+        let appName = app.name.lowercased()
+        let rawBundleName = app.bundleName.lowercased()
+
+        var found: [UninstallItem] = []
+        var seenPaths = Set<String>()
+
+        func addPath(_ path: String, category: UninstallCategory, confidence: UninstallMatchConfidence) {
+            let standardized = (path as NSString).standardizingPath
+            guard !seenPaths.contains(standardized), fm.fileExists(atPath: standardized) else { return }
+            seenPaths.insert(standardized)
+            let size = calculateDirectorySize(standardized)
+            found.append(UninstallItem(path: standardized, category: category, sizeBytes: size, confidence: confidence))
+        }
+
+        // 1. Main Application Bundle
+        addPath(appPath, category: .application, confidence: .application)
+
+        // 2. Scan ~/Library and /Library directories discovered in binary __cstring
+        let homeLib = (NSHomeDirectory() as NSString).appendingPathComponent("Library")
+        let sysLib = "/Library"
+
+        let searchSpec: [(String, UninstallCategory)] = [
+            ("Application Support", .support),
+            ("Caches", .caches),
+            ("Preferences", .preferences),
+            ("Preferences/ByHost", .preferences),
+            ("Containers", .containers),
+            ("Group Containers", .containers),
+            ("HTTPStorages", .caches),
+            ("Saved Application State", .savedState),
+            ("Logs", .logs),
+            ("Logs/DiagnosticReports", .logs),
+            ("CrashReporter", .logs),
+            ("WebKit", .other),
+            ("Application Scripts", .other),
+            ("LaunchAgents", .launchAgents),
+            ("LaunchDaemons", .launchAgents)
+        ]
+
+        for root in [homeLib, sysLib] {
+            for (subDir, category) in searchSpec {
+                let dirPath = (root as NSString).appendingPathComponent(subDir)
+                guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else { continue }
+                for entry in entries {
+                    if let confidence = UninstallCandidateMatcher.confidence(
+                        entry: entry, subdirectory: subDir, bundleID: bundleId, names: [appName, rawBundleName]
+                    ) {
+                        let fullPath = (dirPath as NSString).appendingPathComponent(entry)
+                        addPath(fullPath, category: category, confidence: confidence)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
     public func toggleSelection(for itemID: UUID) {
+        guard !isScanning && !isUninstalling else { return }
         if let idx = items.firstIndex(where: { $0.id == itemID }) {
             items[idx].isSelected.toggle()
         }
     }
 
     public func performUninstall(completion: @escaping (Bool) -> Void) {
-        guard let app = targetApp else {
+        guard !isScanning, !isUninstalling, let app = targetApp,
+              let completedScanID = completedScanID,
+              scanToken.accepts(completedScanID, applicationID: app.id) else {
             completion(false)
             return
         }
-
-        // Terminate running application first if running
-        let runningApps = NSWorkspace.shared.runningApplications.filter {
-            $0.bundleIdentifier == app.bundleId || $0.bundleURL?.path == app.url.path
-        }
-        for running in runningApps {
-            if !running.terminate() {
-                running.forceTerminate()
-            }
-        }
-
         let selectedPaths = items.filter(\.isSelected).map(\.path)
-        var failedPaths: [String] = []
-
-        for path in selectedPaths {
-            let url = URL(fileURLWithPath: path)
-            do {
-                try fm.trashItem(at: url, resultingItemURL: nil)
-            } catch {
-                failedPaths.append(path)
-            }
+        guard !selectedPaths.isEmpty else {
+            completion(false)
+            return
         }
-
-        // Fallback to privileged AppleScript deletion if moving to Trash failed due to permissions
-        if !failedPaths.isEmpty {
-            let escaped = failedPaths.map { path in
-                "POSIX file \"\(path.replacingOccurrences(of: "\"", with: "\\\""))\""
-            }.joined(separator: ", ")
-            let scriptSource = "tell application \"Finder\" to delete {\(escaped)}"
-            if let script = NSAppleScript(source: scriptSource) {
-                var errorDict: NSDictionary?
-                script.executeAndReturnError(&errorDict)
-                if errorDict != nil {
-                    errorMessage = "部分受保护文件需要管理员权限或无法移入废纸篓。"
+        let removesApplication = selectedPaths.contains { URL(fileURLWithPath: $0).standardizedFileURL == app.url.standardizedFileURL }
+        if removesApplication && !prepareApplicationRemoval(app) {
+            errorMessage = "已请求应用退出。请先保存工作并退出应用，再重试移至废纸篓。"
+            completion(false)
+            return
+        }
+        errorMessage = nil
+        isUninstalling = true
+        let operations = fileOperations
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = UninstallExecutor.perform(paths: selectedPaths, applicationURL: app.url, operations: operations)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isUninstalling = false
+                if result.removedApplication { self.removeRecord(app) }
+                self.items.removeAll { item in
+                    result.removedPaths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") }
                 }
+                if !result.failures.isEmpty {
+                    self.errorMessage = "以下文件未能移至废纸篓：\n" + result.failures.map {
+                        "\($0.path)：\($0.message)"
+                    }.joined(separator: "\n")
+                }
+                completion(result.succeeded)
             }
         }
-
-        ApplicationManager.shared.removeAppRecord(app)
-        completion(true)
     }
 
-    private func calculateDirectorySize(_ path: String) -> Int64 {
+    private static func calculateDirectorySize(_ path: String) -> Int64 {
+        let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
         if !isDir.boolValue {
@@ -255,7 +289,7 @@ public final class AppUninstallManager: ObservableObject {
 }
 
 /// Replicates `UninstallWindowController` & `UninstallContentView`
-public final class UninstallWindowController: NSWindowController {
+public final class UninstallWindowController: NSWindowController, NSWindowDelegate {
     public static let shared = UninstallWindowController()
 
     private init() {
@@ -270,6 +304,7 @@ public final class UninstallWindowController: NSWindowController {
         window.isReleasedWhenClosed = false
         window.center()
         super.init(window: window)
+        window.delegate = self
         window.contentView = NSHostingView(rootView: UninstallContentView(onClose: { [weak self] in
             self?.window?.close()
         }))
@@ -281,10 +316,15 @@ public final class UninstallWindowController: NSWindowController {
     }
 
     public func present(for app: LaunchpadApp) {
+        guard !AppUninstallManager.shared.isUninstalling else { return }
         AppUninstallManager.shared.scanRelatedFiles(for: app)
         window?.center()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        AppUninstallManager.shared.cancelScan()
     }
 }
 
@@ -354,6 +394,9 @@ public struct UninstallContentView: View {
                                                 .foregroundColor(.secondary)
                                                 .lineLimit(1)
                                                 .truncationMode(.middle)
+                                            Text(item.confidence.explanation)
+                                                .font(.caption2)
+                                                .foregroundColor(item.confidence.selectedByDefault ? .secondary : .orange)
                                         }
 
                                         Spacer()
@@ -378,6 +421,7 @@ public struct UninstallContentView: View {
                     }
                 }
                 .listStyle(.inset)
+                .disabled(manager.isUninstalling)
             }
 
             if let errorMessage = manager.errorMessage {
@@ -396,25 +440,28 @@ public struct UninstallContentView: View {
                         manager.items[idx].isSelected = true
                     }
                 }
+                .disabled(manager.isScanning || manager.isUninstalling)
                 Button("仅选残留项") {
                     for idx in manager.items.indices {
                         manager.items[idx].isSelected = (manager.items[idx].category != .application)
                     }
                 }
+                .disabled(manager.isScanning || manager.isUninstalling)
                 Spacer()
                 Button("取消") {
                     onClose()
                 }
                 .keyboardShortcut(.cancelAction)
+                .disabled(manager.isUninstalling)
 
                 Button("移至废纸篓 (\(manager.formattedTotalSelectedSize))") {
-                    manager.performUninstall { _ in
-                        onClose()
+                    manager.performUninstall { succeeded in
+                        if succeeded { onClose() }
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
-                .disabled(manager.items.filter(\.isSelected).isEmpty)
+                .disabled(manager.isScanning || manager.isUninstalling || manager.items.filter(\.isSelected).isEmpty)
             }
             .padding(16)
         }

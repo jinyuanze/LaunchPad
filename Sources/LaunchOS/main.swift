@@ -32,31 +32,42 @@ public final class LaunchOSApplication: NSApplication {
 /// Replicates `AppDelegate` from LaunchOS binary (`AppDelegate.swift`)
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let launchDate = Date()
-
-    private var isLaunchedAtLogin: Bool {
-        // 1. Check command line arguments passed by system or launch agents
-        let args = CommandLine.arguments
-        if args.contains("--login") || args.contains("--login-item") || args.contains("--background") || args.contains("-background") || args.contains("--hidden") || args.contains("-hidden") {
-            return true
-        }
-
-        // 2. Check AppleEvent attribute keyAELaunchedAsLogInItem ('lgit' = 0x6c676974)
-        if let event = NSAppleEventManager.shared().currentAppleEvent {
-            let lgit = AEKeyword(0x6c676974)
-            if event.attributeDescriptor(forKeyword: lgit) != nil {
-                return true
-            }
-        }
-
-        // 3. System boot check: if startAtLogin is enabled and system uptime is within 180s, it was auto-launched on boot
-        if AppState.shared.startAtLogin && ProcessInfo.processInfo.systemUptime < 180 {
-            return true
-        }
-
-        return false
-    }
+    private var showObserver: NSObjectProtocol?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        let startupDecision = LaunchStartupPolicy.evaluate(
+            arguments: CommandLine.arguments,
+            currentAppleEvent: NSAppleEventManager.shared().currentAppleEvent,
+            notificationUserInfo: notification.userInfo
+        )
+
+        let bundleID = Bundle.main.bundleIdentifier ?? "app.launchos.replica"
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let existingInstances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+        if let existing = existingInstances.first {
+            if !startupDecision.shouldStaySilent {
+                DistributedNotificationCenter.default().postNotificationName(
+                    Notification.Name("app.launchos.replica.show"),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                existing.activate(options: .activateIgnoringOtherApps)
+            } else {
+                NSLog("[LaunchPad] Duplicate silent launch (%@); terminating quietly without revealing Launchpad.", startupDecision.silentReason?.rawValue ?? "unknown")
+            }
+            NSApp.terminate(nil)
+            return
+        }
+
+        showObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("app.launchos.replica.show"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            LaunchpadWindowController.shared.show()
+        }
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") ?? Bundle.main.url(forResource: "Launchpad-Light", withExtension: "icns"),
            let image = NSImage(contentsOf: iconURL) {
             NSApp.applicationIconImage = image
@@ -71,15 +82,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Start global monitors (Hot Corners, Carbon Shortcut, F4, Trackpad Pinch, Finder Watcher)
         HotCornersMonitor.shared.start()
         InputEventMonitor.shared.start()
-        FinderMonitor.shared.startWatching(paths: ApplicationManager.shared.sources.map(\.path))
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+                ApplicationManager.shared.scanApplications()
+            }
+        }
 
         // Only show Launchpad if manually opened by user; remain silent in background on login auto-start
-        if !isLaunchedAtLogin {
+        if !startupDecision.shouldStaySilent {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 LaunchpadWindowController.shared.show()
             }
         } else {
-            NSLog("[LaunchPad] Auto-started at login/system boot; remaining quietly in background.")
+            NSLog("[LaunchPad] Auto-started silently (%@); remaining quietly in background.", startupDecision.silentReason?.rawValue ?? "unknown")
         }
     }
 
@@ -87,7 +102,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard Date().timeIntervalSince(launchDate) > 0.8 else {
             return true
         }
-        LaunchpadWindowController.shared.toggle()
+        // Reopening the app is an explicit request to bring the launcher forward.
+        // A panel on another Space must not turn this request into a hide.
+        LaunchpadWindowController.shared.show()
         return true
     }
 
@@ -96,8 +113,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             if url.scheme == "launchos" {
                 handleCustomURLScheme(url)
             } else if url.pathExtension.lowercased() == "launchos" {
-                try? ApplicationManager.shared.importBackup(from: url)
-                LaunchpadWindowController.shared.show()
+                do {
+                    try ApplicationManager.shared.importBackup(from: url)
+                    LaunchpadWindowController.shared.show()
+                } catch {
+                    let alert = NSAlert(error: error)
+                    alert.runModal()
+                }
             }
         }
     }

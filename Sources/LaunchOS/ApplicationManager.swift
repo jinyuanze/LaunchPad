@@ -3,7 +3,6 @@ import AppKit
 import SwiftUI
 import CoreData
 import Combine
-import SQLite3
 
 // MARK: - AppIconRepository (Reconstructed from LaunchOS/AppIconRepository.swift)
 
@@ -11,6 +10,12 @@ public final class AppIconRepository {
     public static let shared = AppIconRepository()
 
     private let cache = NSCache<NSString, NSImage>()
+    private let folderIconQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private let colorCache = NSCache<NSString, NSNumber>()
     private let lock = NSLock()
     private let persistentCacheDirectoryURL: URL
@@ -22,6 +27,24 @@ public final class AppIconRepository {
             .appendingPathComponent("AppIcons", isDirectory: true)
         try? FileManager.default.createDirectory(at: persistentCacheDirectoryURL, withIntermediateDirectories: true)
         cache.countLimit = 400
+    }
+
+    func cachedIcon(for app: LaunchpadApp, pointSize: CGFloat) -> NSImage? {
+        cache.object(forKey: "\(app.bundleId)|\(app.url.path)|\(Int(pointSize))" as NSString)
+    }
+
+    func folderIcon(for app: LaunchpadApp) async -> NSImage {
+        if let cached = cachedIcon(for: app, pointSize: 128) { return cached }
+        let path = app.url.path
+        let image: NSImage = await withCheckedContinuation { continuation in
+            folderIconQueue.addOperation {
+                let image = NSWorkspace.shared.icon(forFile: path).copy() as! NSImage
+                image.size = NSSize(width: 128, height: 128)
+                continuation.resume(returning: image)
+            }
+        }
+        cache.setObject(image, forKey: "\(app.bundleId)|\(path)|128" as NSString)
+        return image
     }
 
     public func icon(for app: LaunchpadApp, pointSize: CGFloat = 128) -> NSImage {
@@ -165,18 +188,22 @@ public final class ApplicationManager: ObservableObject {
     @Published public private(set) var filteredGroups: [LaunchpadGroup] = []
     @Published public private(set) var hiddenApps: [LaunchpadApp] = []
     @Published public private(set) var sources: [AppSourceItem] = []
-    @Published public var currentSearchQuery: String = "" {
-        didSet {
-            if oldValue.isEmpty && !currentSearchQuery.isEmpty {
-                searchReturnPosition = AppState.shared.currentPage
-            } else if !oldValue.isEmpty && currentSearchQuery.isEmpty {
-                if let pos = searchReturnPosition {
-                    AppState.shared.currentPage = pos
-                }
-            }
-            applyFilterAndSort()
+    private var effectiveSearchQuery = ""
+    private lazy var searchScheduler = SearchQueryScheduler { [weak self] query in
+        guard let self else { return }
+        if self.effectiveSearchQuery.isEmpty && !query.isEmpty {
+            self.searchReturnPosition = AppState.shared.currentPage
+        } else if !self.effectiveSearchQuery.isEmpty && query.isEmpty,
+                  let page = self.searchReturnPosition {
+            AppState.shared.currentPage = page
         }
+        self.effectiveSearchQuery = query
+        self.applyFilterAndSort()
     }
+    @Published public var currentSearchQuery: String = "" {
+        didSet { searchScheduler.submit(currentSearchQuery) }
+    }
+    public func flushSearchQuery() { searchScheduler.flush() }
     public var searchReturnPosition: Int? = nil
     @Published public var selectedSearchAppID: String? = nil
     @Published public var openedFolderID: String? = nil
@@ -222,15 +249,57 @@ public final class ApplicationManager: ObservableObject {
     ]
 
     private var cancellables = Set<AnyCancellable>()
+    private let scanQueue = DispatchQueue(label: "app.launchos.replica.scan", qos: .utility)
+    private var scanGeneration = 0
+    @Published public private(set) var isScanning = false
+    private var reconciler = LayoutReconciler()
+    private var missingAppRescan: DispatchWorkItem?
+    private struct DragSnapshot {
+        let groups: [LaunchpadGroup]
+        let page: Int
+        let folder: String?
+        let selection: Set<String>
+    }
+    private var dragLayout = ReversibleSession<DragSnapshot>()
+    private var scanDeferred = false
+    @Published public private(set) var isImporting = false
+    private let importJob = BackgroundImportJob<DatabaseLayoutImport>()
+    private var layoutRevision = 0
+
+    public func beginDragLayout() {
+        dragLayout.begin(DragSnapshot(groups: allGroups, page: AppState.shared.currentPage,
+            folder: openedFolderID, selection: selectedGroupIDs))
+    }
+    public func cancelDragLayout() {
+        guard let snapshot = dragLayout.finish() else { return }
+        allGroups = snapshot.groups
+        openedFolderID = snapshot.folder
+        selectedGroupIDs = snapshot.selection
+        AppState.shared.currentPage = snapshot.page
+        applyFilterAndSort()
+        resumeDeferredScan()
+    }
+    public func commitDragLayout() {
+        guard dragLayout.finish() != nil else { return }
+        saveLayoutToCoreData()
+        applyFilterAndSort()
+        resumeDeferredScan()
+    }
+    private func resumeDeferredScan() {
+        if scanDeferred { scanDeferred = false; scanApplications() }
+    }
+
+
 
     private init() {
         loadSourcesFromCoreData()
         loadLayoutFromCoreData()
         if allGroups.isEmpty {
-            // Try importing existing LaunchOS database if present on this machine, then scan apps
-            _ = importFromExistingLaunchOSDatabaseIfAvailable()
-        }
-        scanApplications()
+            // Defer until singleton initialization is complete; never block launch on database IO.
+            DispatchQueue.main.async { [weak self] in
+                self?.importFromExistingLaunchOSDatabaseIfAvailable { _ in self?.scanApplications() }
+            }
+        } else { scanApplications() }
 
         NotificationCenter.default.publisher(for: .preferencesChanged)
             .receive(on: RunLoop.main)
@@ -242,12 +311,13 @@ public final class ApplicationManager: ObservableObject {
 
     // MARK: - App Source Management
 
-    public func loadSourcesFromCoreData() {
+    public func loadSourcesFromCoreData(createDefaultsIfEmpty: Bool = true) {
         let ctx = PersistenceController.shared.viewContext
         let req = NSFetchRequest<SourceEntity>(entityName: "SourceEntity")
         let entities = (try? ctx.fetch(req)) ?? []
 
-        if entities.isEmpty {
+        if entities.isEmpty && createDefaultsIfEmpty
+            && !UserDefaults.standard.bool(forKey: "didInitializeAppSources") {
             for (path, sType) in defaultSystemDirectories {
                 let entity = SourceEntity(context: ctx)
                 entity.id = UUID()
@@ -259,6 +329,7 @@ public final class ApplicationManager: ObservableObject {
         }
 
         let refreshed = (try? ctx.fetch(req)) ?? []
+        UserDefaults.standard.set(true, forKey: "didInitializeAppSources")
         self.sources = refreshed.compactMap { ent in
             guard let path = ent.path else { return nil }
             let id = ent.id ?? UUID()
@@ -267,6 +338,7 @@ public final class ApplicationManager: ObservableObject {
         }.sorted { $0.type.rawValue < $1.type.rawValue || ($0.type == $1.type && $0.path < $1.path) }
 
         AppState.shared.customAppDirectoryCount = sources.filter { $0.isCustom && $0.enabled }.count
+        FinderMonitor.shared.startWatching(paths: sources.filter(\.enabled).map(\.path))
     }
 
     public func toggleSource(_ source: AppSourceItem, enabled: Bool) {
@@ -311,236 +383,54 @@ public final class ApplicationManager: ObservableObject {
     // MARK: - Application Scanning & Metadata
 
     public func scanApplications() {
-        let fm = FileManager.default
-        let enabledPaths = sources.filter { $0.enabled }.map { $0.path }
-        var discoveredURLs: [URL] = []
-        var seenPaths = Set<String>()
-
-        for dirPath in enabledPaths {
-            let dirURL = URL(fileURLWithPath: dirPath)
-            guard let enumerator = fm.enumerator(
-                at: dirURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .isApplicationKey, .isAliasFileKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
-
-            for case let fileURL as URL in enumerator {
-                if enumerator.level > 2 {
-                    enumerator.skipDescendants()
-                    continue
-                }
-                if fileURL.pathExtension.lowercased() == "app" {
-                    let resolvedPath = fileURL.resolvingSymlinksInPath().path
-                    if !seenPaths.contains(resolvedPath) {
-                        seenPaths.insert(resolvedPath)
-                        discoveredURLs.append(fileURL)
-                    }
-                    enumerator.skipDescendants()
-                }
-            }
-        }
-
-        // Include allowlisted CoreServices apps (like Finder, Screen Sharing)
-        for coreAppPath in coreServicesAllowlist {
-            if fm.fileExists(atPath: coreAppPath), !seenPaths.contains(coreAppPath) {
-                seenPaths.insert(coreAppPath)
-                discoveredURLs.append(URL(fileURLWithPath: coreAppPath))
-            }
-        }
-
-        var scannedByBundleOrPath: [String: LaunchpadApp] = [:]
-        for appURL in discoveredURLs {
-            guard let app = parseAppBundle(at: appURL) else { continue }
-            // Skip original LaunchOS or our own replica if desired, or keep all productivity apps
-            if app.bundleId == "app.remixdesign.LaunchOSReplica" { continue }
-            scannedByBundleOrPath[app.id] = app
-        }
-
-        reconcileScannedAppsWithDatabase(scannedByBundleOrPath)
+        dispatchPrecondition(condition: .onQueue(.main))
+        scanGeneration &+= 1
+        guard !isScanning else { return } // At most one active scan and one latest pending snapshot.
+        beginScan()
     }
 
-    private func parseAppBundle(at url: URL) -> LaunchpadApp? {
-        let bundle = Bundle(url: url)
-        let info = bundle?.infoDictionary
-        let rawBundleId = bundle?.bundleIdentifier
-            ?? (info?["CFBundleIdentifier"] as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        let bundleName = (info?["CFBundleName"] as? String)
-            ?? url.deletingPathExtension().lastPathComponent
-        let localizedName = FileManager.default.displayName(atPath: url.path)
-            .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored, .backwards])
-        let displayName = (bundle?.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
-            ?? (bundle?.localizedInfoDictionary?["CFBundleName"] as? String)
-            ?? (info?["CFBundleDisplayName"] as? String)
-            ?? localizedName
-
-        let category = (info?["LSApplicationCategoryType"] as? String) ?? "public.app-category.utilities"
-        let version = (info?["CFBundleShortVersionString"] as? String) ?? "1.0"
-        let build = (info?["CFBundleVersion"] as? String) ?? "1"
-
-        var addedDate = Date.distantPast
-        var lastOpenedDate = Date.distantPast
-        if let mdItem = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL) {
-            if let added = MDItemCopyAttribute(mdItem, kMDItemDateAdded) as? Date {
-                addedDate = added
-            } else if let created = MDItemCopyAttribute(mdItem, kMDItemContentCreationDate) as? Date {
-                addedDate = created
-            }
-            if let used = MDItemCopyAttribute(mdItem, kMDItemLastUsedDate) as? Date {
-                lastOpenedDate = used
+    private func beginScan() {
+        guard !dragLayout.isActive, !isImporting else { scanDeferred = true; return }
+        let generation = scanGeneration
+        let snapshot = sources
+        let allowlist = coreServicesAllowlist
+        isScanning = true
+        scanQueue.async { [weak self] in
+            let result = ApplicationScanner.scan(sources: snapshot, allowlist: allowlist)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isScanning = false
+                guard generation == self.scanGeneration else { self.beginScan(); return }
+                guard !self.dragLayout.isActive, !self.isImporting else { self.scanDeferred = true; return }
+                self.reconcileScannedAppsWithDatabase(result)
             }
         }
-
-        let id = "\(rawBundleId)|\(url.path)"
-        return LaunchpadApp(
-            id: id,
-            name: displayName,
-            defaultName: displayName,
-            alias: nil,
-            bundleId: rawBundleId,
-            bundleName: bundleName,
-            url: url,
-            category: category,
-            version: version,
-            build: build,
-            order: 0,
-            hidden: false,
-            addedDate: addedDate,
-            lastOpenedDate: lastOpenedDate,
-            isSourceUnavailable: !FileManager.default.fileExists(atPath: url.path)
-        )
     }
+
 
     // MARK: - Core Data Synchronization
 
-    private func reconcileScannedAppsWithDatabase(_ scanned: [String: LaunchpadApp]) {
-        var existingFlatApps: [String: LaunchpadApp] = [:]
-        for group in allGroups {
-            for app in group.apps {
-                existingFlatApps[app.bundleId] = app
-                existingFlatApps[app.id] = app
-            }
-        }
-        for app in hiddenApps {
-            existingFlatApps[app.bundleId] = app
-            existingFlatApps[app.id] = app
-        }
-
-        // Update metadata of existing groups
-        var updatedGroups: [LaunchpadGroup] = []
-        var matchedKeys = Set<String>()
-
-        for var group in allGroups {
-            var newGroupApps: [LaunchpadApp] = []
-            for var app in group.apps {
-                if let match = scanned[app.id] ?? scanned.values.first(where: { $0.bundleId == app.bundleId }) {
-                    matchedKeys.insert(match.id)
-                    app.url = match.url
-                    app.version = match.version
-                    app.build = match.build
-                    app.addedDate = match.addedDate
-                    app.lastOpenedDate = match.lastOpenedDate
-                    app.isSourceUnavailable = false
-                    if !app.hidden {
-                        newGroupApps.append(app)
-                    }
-                }
-            }
-            if !newGroupApps.isEmpty {
-                group.apps = newGroupApps
-                updatedGroups.append(group)
-            }
-        }
-
-        var updatedHidden: [LaunchpadApp] = []
-        for var app in hiddenApps {
-            if let match = scanned[app.id] ?? scanned.values.first(where: { $0.bundleId == app.bundleId }) {
-                matchedKeys.insert(match.id)
-                app.url = match.url
-                app.hidden = true
-                updatedHidden.append(app)
-            }
-        }
-
-        // Newly discovered apps go to the last page or fill available pages
-        let newApps = scanned.values
-            .filter { !matchedKeys.contains($0.id) }
-            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
-
-        let cap = AppState.shared.pageCapacity
-        var maxPage = updatedGroups.map { $0.page }.max() ?? 0
-        var countOnMaxPage = updatedGroups.filter { $0.page == maxPage }.count
-        var nextOrder = (updatedGroups.filter { $0.page == maxPage }.map { $0.order }.max() ?? -1) + 1
-
-        for var app in newApps {
-            if countOnMaxPage >= cap {
-                maxPage += 1
-                countOnMaxPage = 0
-                nextOrder = 0
-            }
-            app.order = 0
-            let grp = LaunchpadGroup(
-                id: UUID().uuidString,
-                name: app.displayName,
-                isFolder: false,
-                page: maxPage,
-                order: nextOrder,
-                apps: [app]
-            )
-            updatedGroups.append(grp)
-            countOnMaxPage += 1
-            nextOrder += 1
-        }
-
-        self.allGroups = normalizePagesAndOrders(updatedGroups)
-        self.hiddenApps = updatedHidden
-        AppState.shared.hiddenAppCount = updatedHidden.count
+    private func reconcileScannedAppsWithDatabase(_ scan: ApplicationScanResult) {
+        let result = reconciler.reconcile(groups: allGroups, hidden: hiddenApps,
+            scan: scan, capacity: AppState.shared.pageCapacity)
+        allGroups = result.groups
+        hiddenApps = result.hidden
+        AppState.shared.hiddenAppCount = hiddenApps.count
         saveLayoutToCoreData()
         applyFilterAndSort()
+        missingAppRescan?.cancel()
+        missingAppRescan = nil
+        if !reconciler.firstMissingAt.isEmpty {
+            let work = DispatchWorkItem { [weak self] in self?.scanApplications() }
+            missingAppRescan = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + reconciler.removalGracePeriod + 0.1, execute: work)
+        }
     }
 
-    /// Normalizes page indices and per-page order while cascading any items exceeding `pageCapacity` (`cols * rows`)
-    /// to the front of `page + 1` recursively (replicates `LaunchpadDataManager` overflow cascade at `0x100085418`–`0x100087400`).
     private func normalizePagesAndOrders(_ groups: [LaunchpadGroup]) -> [LaunchpadGroup] {
-        let cap = max(1, AppState.shared.pageCapacity)
-        let distinctPages = Array(Set(groups.map { $0.page })).sorted()
-        var pageBuckets: [[LaunchpadGroup]] = distinctPages.map { oldPage in
-            groups
-                .filter { $0.page == oldPage }
-                .sorted { $0.order < $1.order }
-        }
-
-        // Cascade overflow items from page `p` to the front of page `p + 1`
-        var p = 0
-        while p < pageBuckets.count {
-            if pageBuckets[p].count > cap {
-                let overflow = Array(pageBuckets[p].dropFirst(cap))
-                pageBuckets[p] = Array(pageBuckets[p].prefix(cap))
-                if p + 1 < pageBuckets.count {
-                    pageBuckets[p + 1].insert(contentsOf: overflow, at: 0)
-                } else {
-                    pageBuckets.append(overflow)
-                }
-            }
-            p += 1
-        }
-
-        var result: [LaunchpadGroup] = []
-        for (newPageIdx, bucket) in pageBuckets.enumerated() where !bucket.isEmpty {
-            for (orderIdx, var item) in bucket.enumerated() {
-                item.page = newPageIdx
-                item.order = orderIdx
-                for aIdx in item.apps.indices {
-                    item.apps[aIdx].order = aIdx
-                }
-                if !item.isFolder, let first = item.apps.first {
-                    item.name = first.displayName
-                }
-                result.append(item)
-            }
-        }
-        return result
+        LayoutNormalizer.normalize(groups, capacity: AppState.shared.pageCapacity)
     }
+
 
     public func loadLayoutFromCoreData() {
         let ctx = PersistenceController.shared.viewContext
@@ -587,7 +477,7 @@ public final class ApplicationManager: ObservableObject {
                     LaunchpadGroup(
                         id: gEnt.id ?? UUID().uuidString,
                         name: gEnt.name ?? groupApps.first?.displayName ?? "Folder",
-                        isFolder: gEnt.isFolder && groupApps.count > 1,
+                        isFolder: gEnt.isFolder,
                         page: Int(gEnt.page),
                         order: Int(gEnt.order),
                         apps: groupApps
@@ -632,84 +522,34 @@ public final class ApplicationManager: ObservableObject {
         AppState.shared.hiddenAppCount = loadedHidden.count
     }
 
-    public func saveLayoutToCoreData() {
-        let ctx = PersistenceController.shared.viewContext
-        if let oldGroups = try? ctx.fetch(NSFetchRequest<GroupEntity>(entityName: "GroupEntity")) {
-            oldGroups.forEach { ctx.delete($0) }
-        }
-        if let oldApps = try? ctx.fetch(NSFetchRequest<AppEntity>(entityName: "AppEntity")) {
-            oldApps.forEach { ctx.delete($0) }
-        }
+    @discardableResult
+    public func saveLayoutToCoreData() -> Bool {
+        guard !dragLayout.isActive else { return false } // Preview changes commit only on drop.
+        layoutRevision &+= 1
 
-        for grp in allGroups {
-            let gEnt = GroupEntity(context: ctx)
-            gEnt.id = grp.id
-            gEnt.name = grp.name
-            gEnt.isFolder = grp.isFolder
-            gEnt.page = Int64(grp.page)
-            gEnt.order = Int64(grp.order)
-
-            let orderedApps = NSMutableOrderedSet()
-            for (idx, app) in grp.apps.enumerated() {
-                let aEnt = AppEntity(context: ctx)
-                aEnt.id = app.id
-                aEnt.name = app.name
-                aEnt.alias = app.alias
-                aEnt.bundleId = app.bundleId
-                aEnt.bundleName = app.bundleName
-                aEnt.url = app.url
-                aEnt.category = app.category
-                aEnt.version = app.version
-                aEnt.build = app.build
-                aEnt.order = Int64(idx)
-                aEnt.hidden = false
-                aEnt.group = gEnt
-                orderedApps.add(aEnt)
-            }
-            gEnt.apps = orderedApps
+        let context = PersistenceController.shared.viewContext
+        do {
+            try LayoutStore.apply(groups: allGroups, hidden: hiddenApps, to: context)
+            if context.hasChanges { try context.save() }
+            return true
+        } catch {
+            context.rollback()
+            loadLayoutFromCoreData()
+            showStatusToast("布局保存失败：\(error.localizedDescription)")
+            return false
         }
-
-        for app in hiddenApps {
-            let aEnt = AppEntity(context: ctx)
-            aEnt.id = app.id
-            aEnt.name = app.name
-            aEnt.alias = app.alias
-            aEnt.bundleId = app.bundleId
-            aEnt.bundleName = app.bundleName
-            aEnt.url = app.url
-            aEnt.category = app.category
-            aEnt.version = app.version
-            aEnt.build = app.build
-            aEnt.order = 0
-            aEnt.hidden = true
-        }
-
-        PersistenceController.shared.save()
     }
+
 
     // MARK: - Filtering & Sorting
 
     public func applyFilterAndSort() {
-        let q = currentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = effectiveSearchQuery
         let state = AppState.shared
 
         if !q.isEmpty {
-            var matchingApps: [LaunchpadApp] = []
-            var seenIDs = Set<String>()
-            for grp in allGroups {
-                for app in grp.apps where app.matchesSearch(q) && !seenIDs.contains(app.id) {
-                    matchingApps.append(app)
-                    seenIDs.insert(app.id)
-                }
-            }
-            if state.showHiddenAppsInSearch {
-                for app in hiddenApps where app.matchesSearch(q) && !seenIDs.contains(app.id) {
-                    matchingApps.append(app)
-                    seenIDs.insert(app.id)
-                }
-            }
-            // Sort by relevance score descending (exact match -> prefix -> initials -> pinyin -> contains)
-            matchingApps.sort { $0.searchScore(for: q) > $1.searchScore(for: q) }
+            let candidates = allGroups.flatMap(\.apps) + (state.showHiddenAppsInSearch ? hiddenApps : [])
+            let matchingApps = AppSearchIndex.ranked(candidates, query: q)
 
             self.filteredGroups = matchingApps.enumerated().map { idx, app in
                 LaunchpadGroup(
@@ -799,6 +639,7 @@ public final class ApplicationManager: ObservableObject {
     }
 
     public func launchSelectedSearchApp() {
+        flushSearchQuery()
         let matchingApps = filteredGroups.compactMap { $0.primaryApp }
         guard let app = matchingApps.first(where: { $0.id == selectedSearchAppID }) ?? matchingApps.first else {
             return
@@ -808,6 +649,7 @@ public final class ApplicationManager: ObservableObject {
     }
 
     public func removeAppRecord(_ app: LaunchpadApp) {
+        scanGeneration &+= 1 // Do not let an in-flight pre-uninstall snapshot reinsert the app.
         for i in allGroups.indices.reversed() {
             allGroups[i].apps.removeAll { $0.id == app.id }
             if allGroups[i].apps.isEmpty {
@@ -818,6 +660,7 @@ public final class ApplicationManager: ObservableObject {
             }
         }
         hiddenApps.removeAll { $0.id == app.id }
+        AppState.shared.hiddenAppCount = hiddenApps.count
         allGroups = normalizePagesAndOrders(allGroups)
         saveLayoutToCoreData()
         applyFilterAndSort()
@@ -1491,186 +1334,99 @@ public final class ApplicationManager: ObservableObject {
 
     // MARK: - NativeDataManager (Import from System Launchpad DB or Original LaunchOS DB)
 
-    @discardableResult
-    public func importFromExistingLaunchOSDatabaseIfAvailable() -> Bool {
-        let originalPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/LaunchOS/LaunchOS.sqlite")
-        guard FileManager.default.fileExists(atPath: originalPath) else { return false }
+    public func importFromExistingLaunchOSDatabaseIfAvailable(completion: @escaping (Result<(Int, Int), Error>) -> Void) {
+        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/LaunchOS/LaunchOS.sqlite")
+        startLayoutImport(load: { try OriginalDatabaseImporter.load(from: url) }, completion: completion)
+    }
 
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(originalPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-            return false
+    public func cancelImport() { importJob.cancel() }
+
+    private func startLayoutImport(load: @escaping () throws -> DatabaseLayoutImport,
+                                   completion: @escaping (Result<(Int, Int), Error>) -> Void) {
+        guard !isImporting else {
+            completion(.failure(DatabaseImportError.invalid("已有导入任务正在进行。")))
+            return
         }
-        defer { sqlite3_close(db) }
-
-        struct RawGroup {
-            var pk: Int
-            var id: String
-            var name: String
-            var isFolder: Bool
-            var page: Int
-            var order: Int
-        }
-
-        var rawGroups: [Int: RawGroup] = [:]
-        var gStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT Z_PK, ZID, ZNAME, ZISFOLDER, ZPAGE, ZORDER FROM ZGROUPENTITY ORDER BY ZPAGE, ZORDER", -1, &gStmt, nil) == SQLITE_OK {
-            while sqlite3_step(gStmt) == SQLITE_ROW {
-                let pk = Int(sqlite3_column_int64(gStmt, 0))
-                let zid = sqlite3_column_text(gStmt, 1).map { String(cString: $0) } ?? UUID().uuidString
-                let zname = sqlite3_column_text(gStmt, 2).map { String(cString: $0) } ?? "Folder"
-                let isFolder = sqlite3_column_int(gStmt, 3) != 0
-                let page = Int(sqlite3_column_int64(gStmt, 4))
-                let order = Int(sqlite3_column_int64(gStmt, 5))
-                rawGroups[pk] = RawGroup(pk: pk, id: zid, name: zname, isFolder: isFolder, page: page, order: order)
-            }
-        }
-        sqlite3_finalize(gStmt)
-
-        guard !rawGroups.isEmpty else { return false }
-
-        var appsByGroupPK: [Int: [LaunchpadApp]] = [:]
-        var importedHidden: [LaunchpadApp] = []
-        var aStmt: OpaquePointer?
-        let appQuery = "SELECT ZID, ZNAME, ZBUNDLENAME, ZALIAS, ZBUNDLEID, ZURL, ZCATEGORY, ZVERSION, ZBUILD, ZORDER, ZHIDDEN, ZGROUP FROM ZAPPENTITY ORDER BY ZGROUP, Z_FOK_GROUP, ZORDER"
-        if sqlite3_prepare_v2(db, appQuery, -1, &aStmt, nil) == SQLITE_OK {
-            while sqlite3_step(aStmt) == SQLITE_ROW {
-                let zid = sqlite3_column_text(aStmt, 0).map { String(cString: $0) } ?? UUID().uuidString
-                let zname = sqlite3_column_text(aStmt, 1).map { String(cString: $0) } ?? ""
-                let zbundleName = sqlite3_column_text(aStmt, 2).map { String(cString: $0) } ?? zname
-                let zalias = sqlite3_column_text(aStmt, 3).map { String(cString: $0) }
-                let zbundleId = sqlite3_column_text(aStmt, 4).map { String(cString: $0) } ?? ""
-                let zurlStr = sqlite3_column_text(aStmt, 5).map { String(cString: $0) } ?? ""
-                let zcat = sqlite3_column_text(aStmt, 6).map { String(cString: $0) } ?? ""
-                let zver = sqlite3_column_text(aStmt, 7).map { String(cString: $0) } ?? ""
-                let zbuild = sqlite3_column_text(aStmt, 8).map { String(cString: $0) } ?? ""
-                let zorder = Int(sqlite3_column_int64(aStmt, 9))
-                let zhidden = sqlite3_column_int(aStmt, 10) != 0
-                let zgroup = Int(sqlite3_column_int64(aStmt, 11))
-
-                let url = URL(string: zurlStr) ?? URL(fileURLWithPath: zurlStr)
-                let app = LaunchpadApp(
-                    id: zid,
-                    name: zname,
-                    defaultName: zbundleName,
-                    alias: zalias,
-                    bundleId: zbundleId,
-                    bundleName: zbundleName,
-                    url: url,
-                    category: zcat,
-                    version: zver,
-                    build: zbuild,
-                    order: zorder,
-                    hidden: zhidden,
-                    addedDate: .distantPast,
-                    lastOpenedDate: .distantPast,
-                    isSourceUnavailable: !FileManager.default.fileExists(atPath: url.path)
-                )
-                if zhidden {
-                    importedHidden.append(app)
-                } else {
-                    appsByGroupPK[zgroup, default: []].append(app)
+        LaunchpadDragSession.shared.cancelDrag()
+        let recovery = makeBackupDocument()
+        let revision = layoutRevision
+        let sourceState = sources
+        let settings = recovery.data.setting
+        isImporting = true
+        scanGeneration &+= 1
+        importJob.start(work: {
+            let result = try load()
+            let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("LaunchOSReplica/ImportRecovery", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try BackupCodec.encode(recovery).write(to: directory.appendingPathComponent("before-import-\(UUID().uuidString).launchos"), options: .atomic)
+            return result
+        }) { [weak self] result in
+            guard let self else { return }
+            defer { self.isImporting = false; self.resumeDeferredScan() }
+            do {
+                let imported = try result.get()
+                let state = AppState.shared
+                guard self.layoutRevision == revision, self.sources == sourceState,
+                      state.columnsPerPage == settings.columns, state.rowsPerPage == settings.rows,
+                      state.browsingStyle.rawValue == settings.browsingStyle,
+                      !self.dragLayout.isActive else {
+                    throw DatabaseImportError.invalid("导入期间布局、来源或设置已变化，请重新导入。")
                 }
-            }
+                try self.commitImportedLayout(groups: imported.groups, hidden: imported.hidden)
+                if imported.unresolvedCount > 0 {
+                    self.showStatusToast("部分导入：\(imported.unresolvedCount) 个应用无法匹配。", duration: 8)
+                }
+                completion(.success((imported.groups.reduce(0) { $0 + $1.apps.count } + imported.hidden.count,
+                                     imported.groups.filter(\.isFolder).count)))
+            } catch { completion(.failure(error)) }
         }
-        sqlite3_finalize(aStmt)
+    }
 
-        var builtGroups: [LaunchpadGroup] = []
-        for (_, rg) in rawGroups.sorted(by: { ($0.value.page, $0.value.order) < ($1.value.page, $1.value.order) }) {
-            if let apps = appsByGroupPK[rg.pk], !apps.isEmpty {
-                builtGroups.append(
-                    LaunchpadGroup(
-                        id: rg.id,
-                        name: rg.name,
-                        isFolder: rg.isFolder && apps.count > 1,
-                        page: rg.page,
-                        order: rg.order,
-                        apps: apps
-                    )
-                )
-            }
-        }
-
-        guard !builtGroups.isEmpty else { return false }
-        self.allGroups = normalizePagesAndOrders(builtGroups)
-        self.hiddenApps = importedHidden
-        AppState.shared.hiddenAppCount = importedHidden.count
-        saveLayoutToCoreData()
+    private func commitImportedLayout(groups: [LaunchpadGroup], hidden: [LaunchpadApp]) throws {
+        let normalized = normalizePagesAndOrders(groups)
+        let context = PersistenceController.shared.viewContext
+        try LayoutStore.commit(groups: normalized, hidden: hidden, to: context)
+        scanGeneration &+= 1
+        layoutRevision &+= 1
+        allGroups = normalized
+        hiddenApps = hidden
+        AppState.shared.hiddenAppCount = hidden.count
+        reconciler = LayoutReconciler()
         applyFilterAndSort()
-        return true
     }
 
-    public func importSystemLaunchpadData() -> Result<(Int, Int), Error> {
-        // First try system com.apple.dock.launchpad/db/db via /usr/bin/getconf DARWIN_USER_DIR
-        let pipe = Pipe()
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/getconf")
-        proc.arguments = ["DARWIN_USER_DIR"]
-        proc.standardOutput = pipe
-        try? proc.run()
-        proc.waitUntilExit()
-        let outData = pipe.fileHandleForReading.readDataToEndOfFile()
-        let userDir = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let dockDBPath = (userDir as NSString).appendingPathComponent("com.apple.dock.launchpad/db/db")
-
-        if FileManager.default.fileExists(atPath: dockDBPath),
-           let counts = parseSystemDockLaunchpadSQLite(at: dockDBPath) {
-            return .success(counts)
-        }
-
-        // Fallback to existing LaunchOS database if system Launchpad DB is unavailable (macOS 26+)
-        if importFromExistingLaunchOSDatabaseIfAvailable() {
-            let folderCount = allGroups.filter { $0.isFolder }.count
-            let appCount = allGroups.reduce(0) { $0 + $1.apps.count }
-            return .success((appCount, folderCount))
-        }
-
-        scanApplications()
-        let folderCount = allGroups.filter { $0.isFolder }.count
-        let appCount = allGroups.reduce(0) { $0 + $1.apps.count }
-        return .success((appCount, folderCount))
+    public func importSystemLaunchpadData(completion: @escaping (Result<(Int, Int), Error>) -> Void) {
+        let sourceSnapshot = sources
+        let allowlist = coreServicesAllowlist
+        startLayoutImport(load: {
+            let length = confstr(_CS_DARWIN_USER_DIR, nil, 0)
+            guard length > 0 else { throw SystemLaunchpadImportError.unreadable("无法确定系统用户目录。") }
+            var buffer = [CChar](repeating: 0, count: length)
+            confstr(_CS_DARWIN_USER_DIR, &buffer, length)
+            let database = URL(fileURLWithPath: String(cString: buffer))
+                .appendingPathComponent("com.apple.dock.launchpad/db/db")
+            let scan = ApplicationScanner.scan(sources: sourceSnapshot, allowlist: allowlist)
+            let imported = try SystemLaunchpadImporter.load(from: database, availableApps: Array(scan.apps.values))
+            return DatabaseLayoutImport(groups: imported.groups, hidden: [], unresolvedCount: imported.unresolvedBundleIDs.count)
+        }, completion: completion)
     }
 
-    private func parseSystemDockLaunchpadSQLite(at path: String) -> (Int, Int)? {
-        // Exact queries observed in LaunchOS/NativeDataManager.swift (__cstring):
-        // SELECT rowid, uuid, flags, type, parent_id, ordering FROM items ORDER BY parent_id, ordering
-        // SELECT item_id, title FROM groups
-        // SELECT item_id, title, bundleid, storeid FROM apps
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
-        defer { sqlite3_close(db) }
-
-        var groupTitles: [Int: String] = [:]
-        var gStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT item_id, title FROM groups", -1, &gStmt, nil) == SQLITE_OK {
-            while sqlite3_step(gStmt) == SQLITE_ROW {
-                let id = Int(sqlite3_column_int64(gStmt, 0))
-                if let cstr = sqlite3_column_text(gStmt, 1) {
-                    groupTitles[id] = String(cString: cstr)
-                }
-            }
-        }
-        sqlite3_finalize(gStmt)
-
-        var appRecords: [Int: (title: String, bundleId: String)] = [:]
-        var aStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT item_id, title, bundleid FROM apps", -1, &aStmt, nil) == SQLITE_OK {
-            while sqlite3_step(aStmt) == SQLITE_ROW {
-                let id = Int(sqlite3_column_int64(aStmt, 0))
-                let title = sqlite3_column_text(aStmt, 1).map { String(cString: $0) } ?? ""
-                let bid = sqlite3_column_text(aStmt, 2).map { String(cString: $0) } ?? ""
-                appRecords[id] = (title, bid)
-            }
-        }
-        sqlite3_finalize(aStmt)
-
-        guard !appRecords.isEmpty else { return nil }
-        scanApplications()
-        return (allGroups.reduce(0) { $0 + $1.apps.count }, allGroups.filter { $0.isFolder }.count)
+    private func saveImportRecovery() throws {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LaunchOSReplica/ImportRecovery", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try exportBackup(to: directory.appendingPathComponent("before-import-\(UUID().uuidString).launchos"))
     }
+
 
     // MARK: - BackupManager (.launchos Import / Export)
 
     public func exportBackup(to url: URL) throws {
+        try BackupCodec.encode(makeBackupDocument()).write(to: url, options: .atomic)
+    }
+
+    private func makeBackupDocument() -> LaunchOSBackupDocument {
         let state = AppState.shared
         let setting = LaunchOSBackupDocument.Setting(
             columns: state.columnsPerPage,
@@ -1735,78 +1491,43 @@ public final class ApplicationManager: ObservableObject {
         }
 
         let doc = LaunchOSBackupDocument(
-            metadata: .init(version: "2.4.0", buildVersion: "485", exportDate: Date()),
+            metadata: .init(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
+                            buildVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development", exportDate: Date()),
             data: .init(setting: setting, apps: appRecords, groups: groupRecords, sources: sourceRecords)
         )
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(doc)
-        try data.write(to: url, options: .atomic)
+        return doc
     }
 
     public func importBackup(from url: URL) throws {
+        guard !isImporting else { throw DatabaseImportError.invalid("请等待或取消当前导入。") }
+        LaunchpadDragSession.shared.cancelDrag()
+
         let data = try Data(contentsOf: url)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let doc = try decoder.decode(LaunchOSBackupDocument.self, from: data)
-
-        AppState.shared.columnsPerPage = doc.data.setting.columns
-        AppState.shared.rowsPerPage = doc.data.setting.rows
-        if let style = BrowsingStyle(rawValue: doc.data.setting.browsingStyle) {
-            AppState.shared.browsingStyle = style
-        }
-
-        var appsByGroup: [String: [LaunchpadApp]] = [:]
-        var newHidden: [LaunchpadApp] = []
-
-        for rec in doc.data.apps {
-            let resolvedURL = URL(string: rec.url) ?? URL(fileURLWithPath: rec.url)
-            let app = LaunchpadApp(
-                id: rec.id,
-                name: rec.name,
-                defaultName: rec.bundleName,
-                alias: rec.alias,
-                bundleId: rec.bundleId,
-                bundleName: rec.bundleName,
-                url: resolvedURL,
-                category: rec.category,
-                version: rec.version,
-                build: rec.build,
-                order: rec.order,
-                hidden: rec.hidden,
-                addedDate: .distantPast,
-                lastOpenedDate: .distantPast,
-                isSourceUnavailable: !FileManager.default.fileExists(atPath: resolvedURL.path)
-            )
-            if rec.hidden {
-                newHidden.append(app)
-            } else {
-                appsByGroup[rec.groupId, default: []].append(app)
-            }
-        }
-
-        var newGroups: [LaunchpadGroup] = []
-        for gRec in doc.data.groups {
-            let groupApps = (appsByGroup[gRec.id] ?? []).sorted { $0.order < $1.order }
-            guard !groupApps.isEmpty else { continue }
-            newGroups.append(
-                LaunchpadGroup(
-                    id: gRec.id,
-                    name: gRec.name,
-                    isFolder: gRec.isFolder && groupApps.count > 1,
-                    page: gRec.page,
-                    order: gRec.order,
-                    apps: groupApps
-                )
-            )
-        }
-
-        self.allGroups = normalizePagesAndOrders(newGroups)
-        self.hiddenApps = newHidden
-        AppState.shared.hiddenAppCount = newHidden.count
-        saveLayoutToCoreData()
+        let validated = try BackupValidator.validate(BackupCodec.decode(data))
+        let groups = LayoutNormalizer.normalize(validated.groups, capacity: validated.columns * validated.rows)
+        try saveImportRecovery()
+        let context = PersistenceController.shared.viewContext
+        do {
+            try LayoutStore.apply(groups: groups, hidden: validated.hiddenApps,
+                sources: validated.sources, to: context)
+            try context.save()
+        } catch { context.rollback(); throw error }
+        // Publish only after every record has been validated and the transaction has saved.
+        scanGeneration &+= 1
+        layoutRevision &+= 1
+        allGroups = groups
+        hiddenApps = validated.hiddenApps
+        reconciler = LayoutReconciler()
+        AppState.shared.hiddenAppCount = hiddenApps.count
+        AppState.shared.columnsPerPage = validated.columns
+        AppState.shared.rowsPerPage = validated.rows
+        AppState.shared.browsingStyle = validated.browsingStyle
+        loadSourcesFromCoreData(createDefaultsIfEmpty: false)
+        applyFilterAndSort()
         scanApplications()
     }
+
+
+
 }

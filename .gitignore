@@ -3,3 +3,4 @@
 build/
 *.xcuserstate
 .system_generated/
+.analysis/

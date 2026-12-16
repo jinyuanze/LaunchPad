@@ -183,15 +183,36 @@ public enum SortOrderOption: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+public enum PreferenceCategory: Int {
+    case background = 5
+}
+
 public enum BackgroundStyleType: String, CaseIterable, Identifiable, Codable {
     case wallpaper = "wallpaper"
     case glassEffect = "glassEffect"
 
     public var id: String { rawValue }
+
+    /// Original `BackgroundType` rawValue (`0x10008a384` / `0x100112a88`): `0` = System Wallpaper, `1` = Glass Effect
+    public var storageIndex: Int {
+        switch self {
+        case .wallpaper: return 0
+        case .glassEffect: return 1
+        }
+    }
+
+    public init?(storageIndex: Int) {
+        switch storageIndex {
+        case 0: self = .wallpaper
+        case 1: self = .glassEffect
+        default: return nil
+        }
+    }
+
     public var title: String {
         switch self {
-        case .wallpaper: return "系统壁纸模糊"
-        case .glassEffect: return "毛玻璃材质 (Glass Effect)"
+        case .wallpaper: return "系统壁纸"
+        case .glassEffect: return "毛玻璃"
         }
     }
 }
@@ -204,23 +225,47 @@ public enum GlassMaterialLevel: String, CaseIterable, Identifiable, Codable {
     case ultraThick = "ultraThick"
 
     public var id: String { rawValue }
-    public var title: String {
+
+    /// Original `GlassMaterial` rawValue `0...4` (`0x10008a400`, `0x100113750`, slider `0...4` step `1` at `0x1002959f0`)
+    public var storageIndex: Int {
         switch self {
-        case .ultraThin: return "极薄 (Ultra Thin)"
-        case .thin: return "薄 (Thin)"
-        case .regular: return "标准 (Regular)"
-        case .thick: return "厚 (Thick)"
-        case .ultraThick: return "极厚 (Ultra Thick)"
+        case .ultraThin: return 0
+        case .thin: return 1
+        case .regular: return 2
+        case .thick: return 3
+        case .ultraThick: return 4
         }
     }
 
+    public init(clampingIndex index: Int) {
+        switch index {
+        case ..<1: self = .ultraThin
+        case 1: self = .thin
+        case 2: self = .regular
+        case 3: self = .thick
+        default: self = .ultraThick
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .ultraThin: return "HUD (1)"
+        case .thin: return "全屏 UI (2)"
+        case .regular: return "弹出面板 (3)"
+        case .thick: return "菜单 (4)"
+        case .ultraThick: return "窗口底衬 (5)"
+        }
+    }
+
+    /// Original `DAT_10028a610` lookup table (`0x10002ef58`–`0x10002ef68`, `0x10028a610`):
+    /// `[13 (.hudWindow), 15 (.fullScreenUI), 6 (.popover), 5 (.menu), 21 (.underWindowBackground)]`
     public var nsMaterial: NSVisualEffectView.Material {
         switch self {
         case .ultraThin: return .hudWindow
-        case .thin: return .menu
+        case .thin: return .fullScreenUI
         case .regular: return .popover
-        case .thick: return .sidebar
-        case .ultraThick: return .headerView
+        case .thick: return .menu
+        case .ultraThick: return .underWindowBackground
         }
     }
 }
@@ -373,32 +418,63 @@ public final class AppState: ObservableObject {
         }
     }
 
+    private var suppressBackgroundPreferenceNotification = false
+
     @Published public var backgroundType: BackgroundStyleType {
         didSet {
+            defaults.set(backgroundType.storageIndex, forKey: "BackgroundType")
             defaults.set(backgroundType.rawValue, forKey: "backgroundType")
-            NotificationCenter.default.post(name: .preferencesChanged, object: nil)
+            guard !suppressBackgroundPreferenceNotification else { return }
+            NotificationCenter.default.post(name: .preferencesChanged, object: PreferenceCategory.background)
         }
     }
 
     @Published public var isBlurWallpaper: Bool {
         didSet {
+            defaults.set(isBlurWallpaper, forKey: "IsBlurWallpaper")
             defaults.set(isBlurWallpaper, forKey: "isBlurWallpaper")
-            NotificationCenter.default.post(name: .preferencesChanged, object: nil)
+            guard !suppressBackgroundPreferenceNotification else { return }
+            NotificationCenter.default.post(name: .preferencesChanged, object: PreferenceCategory.background)
         }
     }
 
-    @Published public var wallpaperBlurRadius: Double {
+    @Published public var wallpaperBlurRadius: Int {
         didSet {
             defaults.set(wallpaperBlurRadius, forKey: "WallpaperBlurRadius")
-            NotificationCenter.default.post(name: .preferencesChanged, object: nil)
+            guard !suppressBackgroundPreferenceNotification else { return }
+            NotificationCenter.default.post(name: .preferencesChanged, object: PreferenceCategory.background)
         }
     }
 
     @Published public var glassMaterial: GlassMaterialLevel {
         didSet {
+            defaults.set(glassMaterial.storageIndex, forKey: "GlassMaterial")
             defaults.set(glassMaterial.rawValue, forKey: "glassMaterial")
-            NotificationCenter.default.post(name: .preferencesChanged, object: nil)
+            guard !suppressBackgroundPreferenceNotification else { return }
+            NotificationCenter.default.post(name: .preferencesChanged, object: PreferenceCategory.background)
         }
+    }
+
+    /// Replicates `BackgroundViewController.viewDidLoad` (`0x10002eb9c`–`0x10002ed28`):
+    /// Migrates `!isBlurWallpaper && wallpaperBlurRadius > 0` to `wallpaperBlurRadius = 0` without posting `PreferencesChanged`.
+    public func migrateLegacyWallpaperBlurIfNeeded() {
+        if !isBlurWallpaper && wallpaperBlurRadius > 0 {
+            suppressBackgroundPreferenceNotification = true
+            wallpaperBlurRadius = 0
+            suppressBackgroundPreferenceNotification = false
+        }
+    }
+
+    /// Replicates Settings blur slider `onChange` (`0x10022e6ac`–`0x10022e810`):
+    /// Updates `wallpaperBlurRadius`, sets `isBlurWallpaper = (radius > 0)`, and posts a single `.background` (`5`) notification.
+    public func setWallpaperBlurRadiusFromPreferences(_ radius: Int) {
+        let clamped = max(0, min(40, radius))
+        guard wallpaperBlurRadius != clamped || isBlurWallpaper != (clamped > 0) else { return }
+        suppressBackgroundPreferenceNotification = true
+        wallpaperBlurRadius = clamped
+        isBlurWallpaper = clamped > 0
+        suppressBackgroundPreferenceNotification = false
+        NotificationCenter.default.post(name: .preferencesChanged, object: PreferenceCategory.background)
     }
 
     @Published public var startAtLogin: Bool {
@@ -409,7 +485,7 @@ public final class AppState: ObservableObject {
     }
 
     public var pageCapacity: Int {
-        max(1, columnsPerPage * rowsPerPage)
+        max(1, min(20, columnsPerPage)) * max(1, min(20, rowsPerPage))
     }
 
     private init() {
@@ -418,8 +494,8 @@ public final class AppState: ObservableObject {
         self.iconGrid = preset
         let savedCols = defaults.integer(forKey: "columnsPerPage")
         let savedRows = defaults.integer(forKey: "rowsPerPage")
-        self.columnsPerPage = savedCols > 0 ? savedCols : preset.columns
-        self.rowsPerPage = savedRows > 0 ? savedRows : preset.rows
+        self.columnsPerPage = (1...20).contains(savedCols) ? savedCols : preset.columns
+        self.rowsPerPage = (1...20).contains(savedRows) ? savedRows : preset.rows
 
         self.isFirstLaunch = defaults.object(forKey: "isFirstLaunch") as? Bool ?? true
         self.browsingStyle = BrowsingStyle(rawValue: defaults.string(forKey: "browsingStyle") ?? "") ?? .paged
@@ -437,11 +513,29 @@ public final class AppState: ObservableObject {
         self.hideNames = defaults.object(forKey: "hideNames") as? Bool ?? false
         self.showHiddenAppsInSearch = defaults.object(forKey: "ShowHiddenAppsInSearch") as? Bool ?? true
         self.enableOptionUninstallMode = defaults.object(forKey: "EnableOptionUninstallMode") as? Bool ?? true
-        self.backgroundType = BackgroundStyleType(rawValue: defaults.string(forKey: "backgroundType") ?? "") ?? .wallpaper
-        self.isBlurWallpaper = defaults.object(forKey: "isBlurWallpaper") as? Bool ?? true
-        let blur = defaults.double(forKey: "WallpaperBlurRadius")
-        self.wallpaperBlurRadius = blur > 0 ? blur : 28.0
-        self.glassMaterial = GlassMaterialLevel(rawValue: defaults.string(forKey: "glassMaterial") ?? "") ?? .regular
+        if let rawBgIndex = defaults.object(forKey: "BackgroundType") as? Int,
+           let parsedBg = BackgroundStyleType(storageIndex: rawBgIndex) {
+            self.backgroundType = parsedBg
+        } else {
+            self.backgroundType = BackgroundStyleType(rawValue: defaults.string(forKey: "backgroundType") ?? "") ?? .wallpaper
+        }
+        self.isBlurWallpaper = (defaults.object(forKey: "IsBlurWallpaper") as? Bool)
+            ?? (defaults.object(forKey: "isBlurWallpaper") as? Bool)
+            ?? true
+        if let rawRadiusObj = defaults.object(forKey: "WallpaperBlurRadius") as? NSNumber {
+            self.wallpaperBlurRadius = max(0, rawRadiusObj.intValue)
+        } else {
+            // Original default `30` (`0x1e` at `0x10008a3e8`)
+            self.wallpaperBlurRadius = 30
+        }
+        if let rawGlassIndex = defaults.object(forKey: "GlassMaterial") as? Int {
+            self.glassMaterial = GlassMaterialLevel(clampingIndex: rawGlassIndex)
+        } else if let legacyGlass = GlassMaterialLevel(rawValue: defaults.string(forKey: "glassMaterial") ?? "") {
+            self.glassMaterial = legacyGlass
+        } else {
+            // Original default `0` (`.hudWindow` at `0x10008a400`)
+            self.glassMaterial = .ultraThin
+        }
         self.startAtLogin = defaults.object(forKey: "startAtLogin") as? Bool ?? false
     }
 

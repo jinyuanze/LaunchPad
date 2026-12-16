@@ -211,26 +211,45 @@ public struct PreferencesRootView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            GroupBox("背景材质与模糊") {
+            GroupBox("背景") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Picker("背景风格", selection: $state.backgroundType) {
+                    Picker("类型", selection: $state.backgroundType) {
                         ForEach(BackgroundStyleType.allCases) { bg in
                             Text(bg.title).tag(bg)
                         }
                     }
+                    .pickerStyle(.radioGroup)
 
-                    Picker("液态毛玻璃材质", selection: $state.glassMaterial) {
-                        ForEach(GlassMaterialLevel.allCases) { mat in
-                            Text(mat.title).tag(mat)
+                    if state.backgroundType == .wallpaper {
+                        HStack {
+                            Text("模糊壁纸")
+                            Slider(
+                                value: Binding<Double>(
+                                    get: { Double(state.wallpaperBlurRadius) },
+                                    set: { state.setWallpaperBlurRadiusFromPreferences(Int($0.rounded())) }
+                                ),
+                                in: 0...40,
+                                step: 10
+                            )
+                            Text(state.wallpaperBlurRadius == 0 ? "关闭" : "\(state.wallpaperBlurRadius)")
+                                .monospacedDigit()
+                                .frame(width: 36, alignment: .trailing)
                         }
-                    }
-
-                    HStack {
-                        Text("壁纸模糊半径")
-                        Slider(value: $state.wallpaperBlurRadius, in: 5...60)
-                        Text("\(Int(state.wallpaperBlurRadius)) px")
-                            .monospacedDigit()
-                            .frame(width: 48, alignment: .trailing)
+                    } else {
+                        HStack {
+                            Text("玻璃材质")
+                            Slider(
+                                value: Binding<Double>(
+                                    get: { Double(state.glassMaterial.storageIndex) },
+                                    set: { state.glassMaterial = GlassMaterialLevel(clampingIndex: Int($0.rounded())) }
+                                ),
+                                in: 0...4,
+                                step: 1
+                            )
+                            Text("\(state.glassMaterial.storageIndex + 1)")
+                                .monospacedDigit()
+                                .frame(width: 36, alignment: .trailing)
+                        }
                     }
 
                     Toggle("隐藏应用名称标签", isOn: $state.hideNames)
@@ -295,20 +314,31 @@ public struct PreferencesRootView: View {
                         .buttonStyle(.borderedProminent)
 
                         Button("从原版 LaunchOS 数据库导入") {
-                            if appManager.importFromExistingLaunchOSDatabaseIfAvailable() {
-                                statusBanner = "已成功从 ~/Library/Application Support/LaunchOS/LaunchOS.sqlite 导入布局！"
-                            } else {
-                                statusBanner = "未找到原版 LaunchOS.sqlite 数据库文件。"
+                            statusBanner = "正在读取原版数据库…"
+                            appManager.importFromExistingLaunchOSDatabaseIfAvailable { result in
+                                switch result {
+                                case .success(let (apps, folders)):
+                                    statusBanner = "已导入 \(apps) 个应用与 \(folders) 个文件夹；保留当前应用来源与设置。"
+                                case .failure(let error):
+                                    statusBanner = "导入失败：\(error.localizedDescription)"
+                                }
                             }
-                        }
+                        }.disabled(appManager.isImporting)
 
                         Button("从系统启动台导入") {
-                            switch appManager.importSystemLaunchpadData() {
-                            case .success(let (apps, folders)):
-                                statusBanner = "已导入 \(apps) 个应用与 \(folders) 个文件夹！"
-                            case .failure(let err):
-                                statusBanner = "导入失败：\(err.localizedDescription)"
+                            statusBanner = "正在扫描并读取系统布局…"
+                            appManager.importSystemLaunchpadData { result in
+                                switch result {
+                                case .success(let (apps, folders)):
+                                    statusBanner = "已导入 \(apps) 个应用与 \(folders) 个文件夹！"
+                                case .failure(let err):
+                                    statusBanner = "导入失败：\(err.localizedDescription)"
+                                }
                             }
+                        }.disabled(appManager.isImporting)
+                        if appManager.isImporting {
+                            ProgressView("正在导入…")
+                            Button("取消导入") { appManager.cancelImport() }
                         }
                     }
                 }

@@ -4,343 +4,347 @@ import SwiftUI
 import QuartzCore
 import CoreImage
 import UniformTypeIdentifiers
+import ImageIO
+import os.log
 
-// MARK: - Private SkyLight / CoreAnimation Declarations (from LaunchOS binary 0x100009198..0x10000a210)
+private let windowLogger = Logger(subsystem: "app.remixdesign.LaunchOS", category: "Window")
 
-@_silgen_name("CGSMainConnectionID")
-private func CGSMainConnectionID() -> UInt32
+// MARK: - Replicated LaunchOS 2.5.1 (build 546) BackgroundViewController (`0x10002ea84`–`0x100033508`)
 
-@_silgen_name("CGSHWCaptureWindowList")
-private func CGSHWCaptureWindowList(
-    _ cid: UInt32,
-    _ windowList: UnsafePointer<UInt32>,
-    _ count: Int32,
-    _ options: UInt32
-) -> Unmanaged<CFArray>?
+/// Pure calculation & CoreImage helpers extracted from `LaunchOS.BackgroundViewController` (`0x1000312c8`–`0x1000332f4`)
+/// so the exact 2.5.1 downsampling, blur/color-matrix pipeline, and window scoring can also be unit-tested directly.
+public enum WallpaperPipeline251 {
+    public struct WindowCandidate: Equatable {
+        public let windowID: UInt32
+        public let score: Double
 
-private struct CAColorMatrix {
-    var m11: Float, m12: Float, m13: Float, m14: Float, m15: Float
-    var m21: Float, m22: Float, m23: Float, m24: Float, m25: Float
-    var m31: Float, m32: Float, m33: Float, m34: Float, m35: Float
-    var m41: Float, m42: Float, m43: Float, m44: Float, m45: Float
-}
-
-/// Replicates `LaunchOS.BackgroundViewController` (`0x100005588`–`0x10000a500`)
-/// Captures the active Desktop / Space's live `"Wallpaper"` window via `CGWindowListCopyWindowInfo` + `CGSHWCaptureWindowList`,
-/// applies hardware-accelerated `CAFilter` (`gaussianBlur`, `colorSaturate`, `colorMatrix`), and cross-fades (`wallpaperFadeIn`, `0.36s`, `.easeInEaseOut`)
-/// across Desktop/Space switches (`NSWorkspace.activeSpaceDidChangeNotification`).
-public final class WallpaperBackdropController {
-    public static let shared = WallpaperBackdropController()
-
-    private let wallpaperQueue = DispatchQueue(label: "app.remixdesign.LaunchOS.wallpaper", qos: .userInitiated)
-    private var requestGeneration: Int = 0
-    private var spaceChangeObserver: NSObjectProtocol?
-    private var cachedWallpaper: (image: CGImage?, scale: CGFloat, useBlur: Bool, blurRadius: CGFloat, generation: Int)?
-    fileprivate weak var backdropView: WallpaperBackdropNSView? {
-        didSet {
-            if let view = backdropView, let cached = cachedWallpaper {
-                view.applyWallpaperImage(
-                    cached.image,
-                    scale: cached.scale,
-                    useBlur: cached.useBlur,
-                    blurRadius: cached.blurRadius,
-                    generation: cached.generation,
-                    animated: false
-                )
-            }
+        public init(windowID: UInt32, score: Double) {
+            self.windowID = windowID
+            self.score = score
         }
     }
 
-    private init() {
-        // Observe active Desktop / Space switches (`0x1000069e8`–`0x100006be4`)
-        spaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self = self else { return }
-            let screen = LaunchpadWindowController.shared.currentTargetScreen()
-            self.refreshWallpaper(for: screen, synchronous: false, animated: true)
+    public struct DownsamplePlan: Equatable {
+        public let effectiveRadius: Double
+        public let pixelPerPoint: Double
+        public let downsampleScale: Double
+        public let targetWidth: Double
+        public let targetHeight: Double
+        public let sigma: Double
+    }
+
+    /// Replicates `0x10003148c`–`0x100031660` in `FUN_1000312c8`:
+    /// Computes effective blur radius, adaptive `[1/3, 1/2, 2/3, 1.0]` point-scale downsampling factor
+    /// where `effectiveRadius * factor >= 4.0`, target pixel size (`frinta`, clamped `>= 1`), and Gaussian `sigma`.
+    public static func computeDownsamplePlan(
+        imageWidth: Int,
+        imageHeight: Int,
+        isBlur: Bool,
+        blurRadius: Double,
+        screenPointsWidth: Double
+    ) -> DownsamplePlan {
+        let pixelPerPoint = screenPointsWidth > 0.0 ? (Double(imageWidth) / screenPointsWidth) : 1.0
+        let effectiveRadius: Double
+        let downsampleScale: Double
+
+        if !isBlur {
+            effectiveRadius = 0.0
+            downsampleScale = 1.0
+        } else {
+            effectiveRadius = blurRadius <= 2.0 ? 2.0 : blurRadius
+            let pointScale: Double
+            if effectiveRadius * (1.0 / 3.0) >= 4.0 {
+                pointScale = 1.0 / 3.0
+            } else if effectiveRadius * 0.5 >= 4.0 {
+                pointScale = 0.5
+            } else if effectiveRadius * (2.0 / 3.0) >= 4.0 {
+                pointScale = 2.0 / 3.0
+            } else {
+                pointScale = 1.0
+            }
+            downsampleScale = min(1.0, pointScale / pixelPerPoint)
         }
+
+        let targetWidth = max(1.0, (Double(imageWidth) * downsampleScale).rounded())
+        let targetHeight = max(1.0, (Double(imageHeight) * downsampleScale).rounded())
+        let sigma = downsampleScale * pixelPerPoint * effectiveRadius
+
+        return DownsamplePlan(
+            effectiveRadius: effectiveRadius,
+            pixelPerPoint: pixelPerPoint,
+            downsampleScale: downsampleScale,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight,
+            sigma: sigma
+        )
+    }
+
+    /// Replicates `FUN_1000312c8` (`0x1000312c8`–`0x100031aa0`):
+    /// CoreImage downsampled Gaussian blur + `CIColorControls` saturation (`1.4`) + `CIColorMatrix` (`0.7` blurred / `0.8` unblurred).
+    /// Creates a per-call `CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])` and calls `clearCaches()`.
+    public static func processWallpaperImage(
+        _ image: CGImage,
+        isBlur: Bool,
+        blurRadius: Double,
+        screenPointsWidth: Double
+    ) -> CGImage {
+        let width = image.width
+        let height = image.height
+        guard width >= 1, height >= 1 else {
+            return image
+        }
+
+        let context = CIContext(options: [
+            .cacheIntermediates: false,
+            .workingColorSpace: NSNull()
+        ])
+
+        let plan = computeDownsamplePlan(
+            imageWidth: width,
+            imageHeight: height,
+            isBlur: isBlur,
+            blurRadius: blurRadius,
+            screenPointsWidth: screenPointsWidth
+        )
+        let targetRect = CGRect(x: 0.0, y: 0.0, width: plan.targetWidth, height: plan.targetHeight)
+
+        var ciImage = CIImage(cgImage: image).clampedToExtent()
+        if plan.downsampleScale < 1.0 {
+            ciImage = ciImage
+                .samplingLinear()
+                .transformed(by: CGAffineTransform(scaleX: plan.downsampleScale, y: plan.downsampleScale))
+        }
+
+        let brightnessFactor: CGFloat
+        if plan.effectiveRadius > 0.0 {
+            ciImage = ciImage
+                .applyingGaussianBlur(sigma: plan.sigma)
+                .cropped(to: targetRect)
+                .applyingFilter("CIColorControls", parameters: [
+                    kCIInputSaturationKey: 1.4
+                ])
+            brightnessFactor = 0.7
+        } else {
+            brightnessFactor = 0.8
+        }
+
+        ciImage = ciImage.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: brightnessFactor, y: 0.0, z: 0.0, w: 0.0),
+            "inputGVector": CIVector(x: 0.0, y: brightnessFactor, z: 0.0, w: 0.0),
+            "inputBVector": CIVector(x: 0.0, y: 0.0, z: brightnessFactor, w: 0.0),
+            "inputAVector": CIVector(x: 0.0, y: 0.0, z: 0.0, w: 1.0)
+        ])
+
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let output = context.createCGImage(
+            ciImage,
+            from: targetRect,
+            format: .RGBA8,
+            colorSpace: colorSpace
+        )
+        context.clearCaches()
+        return output ?? image
+    }
+
+    /// Replicates `0x100032990`–`0x100032ed0` in `FUN_1000327a8`:
+    /// Selects the highest-scoring on-screen window covering `> 0.9` of `screenBounds`:
+    /// `score = coverage + (name.hasPrefix("Wallpaper") ? 2.0 : 0.0) + (layer < 0 ? 1.0 : 0.0)`
+    public static func selectBestWallpaperWindowID(
+        from windowList: [[String: Any]],
+        screenBounds: CGRect
+    ) -> UInt32? {
+        guard screenBounds.width > 0.0, screenBounds.height > 0.0 else {
+            return nil
+        }
+        let screenArea = Double(screenBounds.width * screenBounds.height)
+        var candidates: [WindowCandidate] = []
+
+        for dict in windowList {
+            let windowNumber: UInt32?
+            if let num = dict[kCGWindowNumber as String] as? UInt32 {
+                windowNumber = num
+            } else if let nsNum = dict[kCGWindowNumber as String] as? NSNumber {
+                windowNumber = nsNum.uint32Value
+            } else {
+                windowNumber = nil
+            }
+            guard let winID = windowNumber,
+                  let boundsObj = dict[kCGWindowBounds as String] as? NSDictionary,
+                  let windowBounds = CGRect(dictionaryRepresentation: boundsObj) else {
+                continue
+            }
+
+            let intersection = windowBounds.intersection(screenBounds)
+            guard !intersection.isNull else { continue }
+            let coverage = Double(intersection.width * intersection.height) / screenArea
+            guard coverage > 0.9 else { continue }
+
+            let hasWallpaperPrefix = (dict[kCGWindowName as String] as? String)?.hasPrefix("Wallpaper") ?? false
+            var score = coverage
+            if hasWallpaperPrefix {
+                score += 2.0
+            }
+            if let windowLayer = (dict[kCGWindowLayer as String] as? Int) ?? (dict[kCGWindowLayer as String] as? NSNumber)?.intValue,
+               windowLayer < 0 {
+                score += 1.0
+            }
+            candidates.append(WindowCandidate(windowID: winID, score: score))
+        }
+
+        guard var best = candidates.first else {
+            return nil
+        }
+        for candidate in candidates.dropFirst() where candidate.score > best.score {
+            best = candidate
+        }
+        return best.windowID
+    }
+
+    /// Replicates `FUN_1000327a8` (`0x1000327a8`–`0x1000332f4`):
+    /// Captures the active Space wallpaper window for `screen` via `CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)`
+    /// and `CGSHWCaptureWindowList(CGSMainConnectionID(), &windowID, 1, 0x80a00)`. No `desktopImageURL` fallback.
+    public static func captureWallpaper(for screen: NSScreen) -> CGImage? {
+        let displayID: CGDirectDisplayID?
+        if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 {
+            displayID = num
+        } else if let nsNum = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            displayID = nsNum.uint32Value
+        } else {
+            displayID = nil
+        }
+        guard let displayID = displayID else {
+            return nil
+        }
+
+        let screenBounds = CGDisplayBounds(displayID)
+        let windowList = (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
+        guard var bestWindowID = selectBestWallpaperWindowID(from: windowList, screenBounds: screenBounds) else {
+            return nil
+        }
+
+        if let mainConnection = NativeOptionalSymbols.mainConnection,
+           let captureWindow = NativeOptionalSymbols.captureWindow {
+            let cid = mainConnection()
+            if let cfArray = captureWindow(cid, &bestWindowID, 1, 0x80a00)?.takeRetainedValue(),
+               CFArrayGetCount(cfArray) > 0,
+               let pointer = CFArrayGetValueAtIndex(cfArray, 0) {
+                let value = Unmanaged<CFTypeRef>.fromOpaque(pointer).takeUnretainedValue()
+                if CFGetTypeID(value) == CGImage.typeID {
+                    return unsafeBitCast(value, to: CGImage.self)
+                }
+            }
+        }
+
+        windowLogger.error("[ERROR] wallpaper capture failed")
+        return nil
+    }
+}
+
+/// Exact replication of `LaunchOS.BackgroundViewController` from LaunchOS 2.5.1 (build 546, arm64 `0x10002ea84`–`0x100033508`).
+/// - No `NSWorkspace.activeSpaceDidChangeNotification` observer
+/// - No `NSWorkspace.desktopImageURL` fallback
+/// - No private `CAFilter` (`gaussianBlur` / `colorSaturate` / `colorMatrix`)
+/// - `.window` mode uses `NSGlassEffectView` (`style = 0`, `cornerRadius = 34.0`, macOS 27+ `WindowGlassTint`)
+/// - `.fullScreen` + `.glassEffect` uses `NSVisualEffectView` (`blendingMode = .behindWindow`, `state = .active`, `DAT_10028a610` material)
+/// - `.fullScreen` + `.wallpaper` runs synchronous capture+CoreImage blur when opening (`immediately == true`),
+///   or asynchronous capture+CoreImage blur with `0.36s` `.easeInEaseOut` `"wallpaperFadeIn"` cross-fade when updating (`immediately == false`),
+///   falling back to `NSColor.black.cgColor` on `view.layer` if capture fails (`0x1000311e0`).
+public final class BackgroundViewController: NSViewController {
+    private let wallpaperContainerLayer = CALayer()
+    private var wallpaperLayer = CALayer()
+    private var standbyWallpaperLayer = CALayer()
+    private let appState: AppState
+    private var visualView: NSVisualEffectView?
+    private var glassView: NSView?
+    private var defaultsObserver: NSObjectProtocol?
+    private let wallpaperQueue = DispatchQueue(label: "app.remixdesign.LaunchOS.wallpaper", qos: .userInitiated)
+    private var wallpaperRequestToken: Int = 0
+
+    /// Asset catalog `WindowGlassTint` (`0x10026dfd0` + `Assets.car`):
+    /// Aqua Display P3 `(1, 1, 1, 0.2)`, DarkAqua Display P3 `(0, 0, 0, 0.0)`.
+    private static let windowGlassTintColor = NSColor(name: nil) { appearance in
+        let match = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+        if match == .darkAqua || match == .vibrantDark {
+            return NSColor(displayP3Red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
+        }
+        return NSColor(displayP3Red: 1.0, green: 1.0, blue: 1.0, alpha: 0.2)
+    }
+
+    public init(appState: AppState = .shared) {
+        self.appState = appState
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
     deinit {
-        if let observer = spaceChangeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
         }
     }
 
-    public func refreshWallpaper(for screen: NSScreen, synchronous: Bool, animated: Bool) {
-        let state = AppState.shared
-        guard state.backgroundType == .wallpaper else {
-            backdropView?.clearWallpaperLayers()
-            return
-        }
+    /// `0x10002ea84`: `loadView`
+    public override func loadView() {
+        self.view = NSView()
+    }
 
-        requestGeneration &+= 1
-        let capturedGen = requestGeneration
-        let backingScale = max(1.0, screen.backingScaleFactor)
-        let blurRadius = max(0.0, state.wallpaperBlurRadius)
-        let useBlur = blurRadius > 0.5
-        let ownPID = ProcessInfo.processInfo.processIdentifier
+    /// `0x10002eae0`: `viewDidLoad` -> `FUN_10002eb9c` + `FUN_10002fe50`
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        setupViewAndLayers()
+        observePreferences()
+    }
 
-        if synchronous {
-            // Synchronous capture on `"app.remixdesign.LaunchOS.wallpaper"` queue (`0x100005ab4`..`0x100005da0`)
-            var capturedImage: CGImage?
-            let caFilterAvailable = Self.canCreateCAFilters()
-            wallpaperQueue.sync {
-                autoreleasepool {
-                    if let rawImage = Self.captureActiveSpaceWallpaper(for: screen, excludingPID: ownPID) {
-                        if useBlur && !caFilterAvailable {
-                            capturedImage = Self.applyCIFilterBlur(to: rawImage, radius: blurRadius) ?? rawImage
-                        } else {
-                            capturedImage = rawImage
-                        }
-                    }
-                }
-            }
-            guard requestGeneration == capturedGen else { return }
-            cachedWallpaper = (capturedImage, backingScale, useBlur, blurRadius, capturedGen)
-            backdropView?.applyWallpaperImage(
-                capturedImage,
-                scale: backingScale,
-                useBlur: useBlur,
-                blurRadius: blurRadius,
-                generation: capturedGen,
-                animated: false
-            )
-        } else {
-            // Asynchronous capture + `0.36s` `wallpaperFadeIn` cross-fade (`0x1000060fc`..`0x100006984`)
-            let caFilterAvailable = Self.canCreateCAFilters()
-            wallpaperQueue.async { [weak self] in
-                var capturedImage: CGImage?
-                autoreleasepool {
-                    if let rawImage = Self.captureActiveSpaceWallpaper(for: screen, excludingPID: ownPID) {
-                        if useBlur && !caFilterAvailable {
-                            capturedImage = Self.applyCIFilterBlur(to: rawImage, radius: blurRadius) ?? rawImage
-                        } else {
-                            capturedImage = rawImage
-                        }
-                    }
-                }
-                DispatchQueue.main.async {
-                    guard let self = self, self.requestGeneration == capturedGen else { return }
-                    self.cachedWallpaper = (capturedImage, backingScale, useBlur, blurRadius, capturedGen)
-                    self.backdropView?.applyWallpaperImage(
-                        capturedImage,
-                        scale: backingScale,
-                        useBlur: useBlur,
-                        blurRadius: blurRadius,
-                        generation: capturedGen,
-                        animated: animated
-                    )
-                }
-            }
+    /// `0x10002eb40`: `viewDidLayout` -> `FUN_100031ac0`
+    public override func viewDidLayout() {
+        super.viewDidLayout()
+        updateWallpaperLayerFrames()
+    }
+
+    /// `0x10002eb9c`: configures layer hierarchy, runs `!isBlurWallpaper && wallpaperBlurRadius > 0` migration, updates frames.
+    private func setupViewAndLayers() {
+        view.wantsLayer = true
+        configureContainerLayer()
+        Self.configureWallpaperLayer(wallpaperLayer)
+        Self.configureWallpaperLayer(standbyWallpaperLayer)
+        standbyWallpaperLayer.opacity = 0.0
+
+        wallpaperContainerLayer.addSublayer(standbyWallpaperLayer)
+        wallpaperContainerLayer.addSublayer(wallpaperLayer)
+        view.layer?.addSublayer(wallpaperContainerLayer)
+
+        appState.migrateLegacyWallpaperBlurIfNeeded()
+        updateWallpaperLayerFrames()
+    }
+
+    /// `0x10002fe50` & `0x10002ffb4`: observes `"PreferencesChanged"` on `.main`, filtering strictly for `.background` (`5`).
+    private func observePreferences() {
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: .preferencesChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let category = notification.object as? PreferenceCategory,
+                  category == .background else { return }
+            self?.updateBackground(immediately: false)
         }
     }
 
-    // MARK: - Live Per-Space Wallpaper Window Capture (`0x100009ea4` & `0x100006bf8`)
-
-    private static func captureActiveSpaceWallpaper(for screen: NSScreen, excludingPID: pid_t) -> CGImage? {
-        guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
-            return fallbackDesktopImage(for: screen)
-        }
-        let screenBounds = CGDisplayBounds(displayID)
-        guard screenBounds.width > 0, screenBounds.height > 0 else {
-            return fallbackDesktopImage(for: screen)
-        }
-        let screenArea = screenBounds.width * screenBounds.height
-
-        guard let windowList = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
-            return fallbackDesktopImage(for: screen)
-        }
-
-        var bestWindowID: UInt32?
-        var bestScore: Double = -Double.infinity
-
-        for dict in windowList {
-            if let ownerPID = dict[kCGWindowOwnerPID as String] as? pid_t, ownerPID == excludingPID {
-                continue
-            }
-            guard let windowNumber = dict[kCGWindowNumber as String] as? UInt32,
-                  let boundsDict = dict[kCGWindowBounds as String] as? [String: Any] else {
-                continue
-            }
-            let x = (boundsDict["X"] as? NSNumber)?.doubleValue ?? 0
-            let y = (boundsDict["Y"] as? NSNumber)?.doubleValue ?? 0
-            let w = (boundsDict["Width"] as? NSNumber)?.doubleValue ?? 0
-            let h = (boundsDict["Height"] as? NSNumber)?.doubleValue ?? 0
-            let windowBounds = CGRect(x: x, y: y, width: w, height: h)
-
-            let intersection = screenBounds.intersection(windowBounds)
-            guard !intersection.isNull else { continue }
-            let coverage = (intersection.width * intersection.height) / screenArea
-            // Original threshold `0.90` (`0x3feccccccccccccd` at `0x100006dbc`)
-            guard coverage > 0.90 else { continue }
-
-            let windowName = dict[kCGWindowName as String] as? String ?? ""
-            let hasWallpaperPrefix = windowName.hasPrefix("Wallpaper")
-            let windowLayer = dict[kCGWindowLayer as String] as? Int ?? 0
-            let isNegativeLayer = windowLayer < 0
-
-            // Original scoring formula (`0x100006f38`–`0x100006f6c`):
-            // `score = coverage + (hasWallpaperPrefix ? 2.0 : 0.0) + (isNegativeLayer ? 1.0 : 0.0)`
-            var score = Double(coverage)
-            if hasWallpaperPrefix { score += 2.0 }
-            if isNegativeLayer { score += 1.0 }
-
-            if score > bestScore {
-                bestScore = score
-                bestWindowID = windowNumber
-            }
-        }
-
-        if var winID = bestWindowID {
-            let cid = CGSMainConnectionID()
-            // Hardware capture options `0x80a00` (`0x10000a204`–`0x10000a20c`)
-            if let cfArray = CGSHWCaptureWindowList(cid, &winID, 1, 0x80a00)?.takeRetainedValue() as? [AnyObject],
-               let first = cfArray.first {
-                let cgImage = first as! CGImage
-                return cgImage
-            }
-        }
-
-        return fallbackDesktopImage(for: screen)
-    }
-
-    private static func fallbackDesktopImage(for screen: NSScreen) -> CGImage? {
-        guard let url = NSWorkspace.shared.desktopImageURL(for: screen),
-              let nsImage = NSImage(contentsOf: url) else {
-            return nil
-        }
-        var rect = NSRect(origin: .zero, size: nsImage.size)
-        return nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
-    }
-
-    // MARK: - CoreImage Fallback Blur (`0x1000081e8`)
-
-    fileprivate static func applyCIFilterBlur(to image: CGImage, radius: CGFloat) -> CGImage? {
-        let context = CIContext(options: [.cacheIntermediates: false])
-        let ciInput = CIImage(cgImage: image)
-        let clamped = ciInput.clampedToExtent()
-        guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
-        filter.setValue(clamped, forKey: kCIInputImageKey)
-        filter.setValue(NSNumber(value: Double(max(2.0, radius))), forKey: kCIInputRadiusKey)
-        guard let output = filter.outputImage?.cropped(to: ciInput.extent) else { return nil }
-        return context.createCGImage(output, from: ciInput.extent)
-    }
-
-    // MARK: - Private CAFilter Helper (`0x100009198`–`0x1000097c0`)
-
-    fileprivate static func canCreateCAFilters() -> Bool {
-        return createCAFilter(type: "colorMatrix") != nil
-    }
-
-    fileprivate static func createCAFilter(type: String) -> NSObject? {
-        guard let cls = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
-        let sel = NSSelectorFromString("filterWithType:")
-        guard let method = class_getClassMethod(cls, sel) else { return nil }
-        typealias FilterWithTypeIMP = @convention(c) (AnyClass, Selector, NSString) -> AnyObject?
-        let imp = unsafeBitCast(method_getImplementation(method), to: FilterWithTypeIMP.self)
-        return imp(cls, sel, type as NSString) as? NSObject
-    }
-
-    fileprivate static func makeColorMatrixValue(isBlurred: Bool) -> NSValue {
-        // `0x10000931c`–`0x100009334`: `0.7` (`0x3f333333`) when blurred, `0.8` (`0x3f4ccccd`) when unblurred
-        let factor: Float = isBlurred ? 0.7 : 0.8
-        var matrix = CAColorMatrix(
-            m11: factor, m12: 0, m13: 0, m14: 0, m15: 0,
-            m21: 0, m22: factor, m23: 0, m24: 0, m25: 0,
-            m31: 0, m32: 0, m33: factor, m34: 0, m35: 0,
-            m41: 0, m42: 0, m43: 0, m44: 1.0, m45: 0
-        )
-        return NSValue(bytes: &matrix, objCType: "{CAColorMatrix=ffffffffffffffffffff}")
-    }
-
-    @discardableResult
-    fileprivate static func configureCAFilters(
-        on layer: CALayer,
-        blurRadius: CGFloat,
-        useBlur: Bool,
-        backingScale: CGFloat
-    ) -> Bool {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-
-        guard let colorMatrixFilter = createCAFilter(type: "colorMatrix") else {
-            layer.filters = nil
-            layer.shouldRasterize = false
-            return false
-        }
-        colorMatrixFilter.setValue(makeColorMatrixValue(isBlurred: useBlur), forKey: "inputColorMatrix")
-
-        if useBlur {
-            guard let saturateFilter = createCAFilter(type: "colorSaturate"),
-                  let blurFilter = createCAFilter(type: "gaussianBlur") else {
-                layer.filters = nil
-                layer.shouldRasterize = false
-                return false
-            }
-            // `0x100009614`: `inputAmount = 1.4` (`0x3ff6666666666666`)
-            saturateFilter.setValue(NSNumber(value: 1.4), forKey: "inputAmount")
-            // `0x10000966c`: `inputHardEdges = true`
-            blurFilter.setValue(NSNumber(value: true), forKey: "inputHardEdges")
-            // `0x1000096c0`: `inputRadius = blurRadius`
-            blurFilter.setValue(NSNumber(value: Double(blurRadius)), forKey: "inputRadius")
-            layer.filters = [blurFilter, saturateFilter, colorMatrixFilter]
-        } else {
-            layer.filters = [colorMatrixFilter]
-        }
-
-        layer.shouldRasterize = true
-        layer.rasterizationScale = backingScale
-        return true
-    }
-}
-
-/// Double-buffered `CALayer` host view replicating `LaunchOS.BackgroundViewController` (`0x100005600`–`0x100008668`)
-public final class WallpaperBackdropNSView: NSView {
-    private let wallpaperContainerLayer = CALayer()
-    private var primaryWallpaperLayer = CALayer()
-    private var secondaryWallpaperLayer = CALayer()
-
-    public override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupLayers()
-    }
-
-    public required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setupLayers()
-    }
-
-    private func setupLayers() {
-        wantsLayer = true
-        guard let rootLayer = self.layer else { return }
-
-        // Configure container layer (`0x1000076b8`–`0x100007824`)
+    /// `0x100030798`: configures `wallpaperContainerLayer`
+    private func configureContainerLayer() {
         wallpaperContainerLayer.masksToBounds = true
         wallpaperContainerLayer.actions = [
             "bounds": NSNull(),
             "position": NSNull(),
             "frame": NSNull()
         ]
-
-        // Configure double-buffered wallpaper layers (`0x100008fa8`–`0x100009194`)
-        Self.configureWallpaperSublayer(primaryWallpaperLayer)
-        Self.configureWallpaperSublayer(secondaryWallpaperLayer)
-        primaryWallpaperLayer.opacity = 1.0
-        secondaryWallpaperLayer.opacity = 0.0
-
-        wallpaperContainerLayer.addSublayer(primaryWallpaperLayer)
-        wallpaperContainerLayer.addSublayer(secondaryWallpaperLayer)
-        rootLayer.addSublayer(wallpaperContainerLayer)
-
-        WallpaperBackdropController.shared.backdropView = self
     }
 
-    private static func configureWallpaperSublayer(_ layer: CALayer) {
+    /// `0x1000325b8`: configures `wallpaperLayer` / `standbyWallpaperLayer`
+    private static func configureWallpaperLayer(_ layer: CALayer) {
         layer.contentsGravity = .resizeAspectFill
         layer.masksToBounds = true
         layer.actions = [
@@ -353,151 +357,378 @@ public final class WallpaperBackdropNSView: NSView {
         ]
     }
 
-    public override func layout() {
-        super.layout()
-        updateLayerFrames()
-    }
-
-    private func updateLayerFrames() {
+    /// `0x100031ac0`: updates container, primary, and standby layer frames with disabled implicit actions.
+    private func updateWallpaperLayerFrames() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let b = bounds
+        let b = view.bounds
         wallpaperContainerLayer.frame = b
-        primaryWallpaperLayer.frame = b
-        secondaryWallpaperLayer.frame = b
+        wallpaperLayer.frame = b
+        standbyWallpaperLayer.frame = b
         CATransaction.commit()
     }
 
-    fileprivate func clearWallpaperLayers() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        primaryWallpaperLayer.removeAllAnimations()
-        secondaryWallpaperLayer.removeAllAnimations()
-        primaryWallpaperLayer.contents = nil
-        secondaryWallpaperLayer.contents = nil
-        primaryWallpaperLayer.opacity = 1.0
-        secondaryWallpaperLayer.opacity = 0.0
-        CATransaction.commit()
+    private func resolveBackingScale(preferredScreen: NSScreen? = nil) -> CGFloat {
+        if let window = view.window {
+            return window.backingScaleFactor
+        }
+        if let preferredScreen {
+            return preferredScreen.backingScaleFactor
+        }
+        if let mainScreen = NSScreen.main {
+            return mainScreen.backingScaleFactor
+        }
+        return 2.0
     }
 
-    /// Applies captured `CGImage` to the active/inactive wallpaper layer and optionally cross-fades (`wallpaperFadeIn`, `0.36s`, `.easeInEaseOut`, `0x100007828`)
-    fileprivate func applyWallpaperImage(
-        _ cgImage: CGImage?,
-        scale: CGFloat,
-        useBlur: Bool,
-        blurRadius: CGFloat,
-        generation: Int,
-        animated: Bool
-    ) {
-        guard let cgImage = cgImage else {
-            clearWallpaperLayers()
+    /// `0x10002ed44` (`FUN_10002ed44`):
+    /// - `immediately == true` (`1`): called when opening LaunchPad from hidden (`0x1000423c8`, `0x100042f90`)
+    /// - `immediately == false` (`0`): called when `displayMode` changes (`0x100042ce0`) or background preference changes (`0x10002ffb4`)
+    public func updateBackground(immediately: Bool) {
+        _ = self.view // Ensure viewDidLoad has run before reading/updating layers
+        switch appState.displayMode {
+        case .window:
+            wallpaperRequestToken += 1
+            clearWallpaperLayers(scale: resolveBackingScale())
+            visualView?.removeFromSuperview()
+            visualView = nil
+            configureWindowGlassView()
+
+        case .fullScreen:
+            glassView?.removeFromSuperview()
+            glassView = nil
+
+            switch appState.backgroundType {
+            case .glassEffect:
+                wallpaperRequestToken += 1
+                clearWallpaperLayers(scale: resolveBackingScale())
+                configureVisualEffectView(
+                    material: appState.glassMaterial.nsMaterial,
+                    blendingMode: .behindWindow
+                )
+
+            case .wallpaper:
+                if immediately {
+                    updateWallpaperSynchronously()
+                } else {
+                    updateWallpaperAsynchronously()
+                }
+            }
+        }
+    }
+
+    /// `0x10002efb0` (`FUN_10002efb0`): synchronous capture + CoreImage blur on `wallpaperQueue.sync`, immediate swap without fade.
+    private func updateWallpaperSynchronously() {
+        guard let window = view.window, let screen = window.screen else {
+            applyCaptureFailureFallback(scale: resolveBackingScale())
             return
         }
 
-        primaryWallpaperLayer.removeAllAnimations()
-        secondaryWallpaperLayer.removeAllAnimations()
+        wallpaperRequestToken += 1
+        let requestToken = wallpaperRequestToken
+        let scale = window.backingScaleFactor
+        let isBlur = appState.isBlurWallpaper
+        let blurRadius = Double(appState.wallpaperBlurRadius)
+        let hasExistingContents = (wallpaperLayer.contents != nil)
+        let targetLayer = hasExistingContents ? standbyWallpaperLayer : wallpaperLayer
+        let screenWidth = Double(screen.frame.width)
 
-        let hasExistingContents = (primaryWallpaperLayer.contents != nil)
-        let targetLayer = hasExistingContents ? secondaryWallpaperLayer : primaryWallpaperLayer
-
-        WallpaperBackdropController.configureCAFilters(
-            on: targetLayer,
-            blurRadius: blurRadius,
-            useBlur: useBlur,
-            backingScale: scale
-        )
-
-        if hasExistingContents {
-            let oldPrimary = primaryWallpaperLayer
-            let newLayer = secondaryWallpaperLayer
-
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            newLayer.removeAllAnimations()
-            newLayer.contents = cgImage
-            newLayer.contentsScale = scale
-            newLayer.frame = bounds
-            newLayer.opacity = 1.0
-            oldPrimary.opacity = 1.0
-            wallpaperContainerLayer.insertSublayer(newLayer, above: oldPrimary)
-            CATransaction.commit()
-
-            if animated {
-                // `0x100007a10`–`0x100007bb8`: `CABasicAnimation(keyPath: "opacity")` `"wallpaperFadeIn"`, `0.36s`, `.easeInEaseOut`
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = NSNumber(value: 0)
-                fade.toValue = NSNumber(value: 1)
-                fade.duration = 0.36
-                fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-
-                CATransaction.begin()
-                CATransaction.setCompletionBlock { [weak self, weak oldPrimary, weak newLayer] in
-                    guard let self = self,
-                          let oldPrimary = oldPrimary,
-                          let newLayer = newLayer,
-                          self.primaryWallpaperLayer === oldPrimary else { return }
-                    self.finalizeLayerSwap(oldPrimary: oldPrimary, newPrimary: newLayer)
+        var processedImage: CGImage?
+        wallpaperQueue.sync {
+            autoreleasepool {
+                guard let captured = WallpaperPipeline251.captureWallpaper(for: screen) else {
+                    return
                 }
-                newLayer.add(fade, forKey: "wallpaperFadeIn")
-                CATransaction.commit()
-            } else {
-                // Immediate swap (`0x100007cfc` / `0x100007ea0`)
-                finalizeLayerSwap(oldPrimary: oldPrimary, newPrimary: newLayer)
+                autoreleasepool {
+                    processedImage = WallpaperPipeline251.processWallpaperImage(
+                        captured,
+                        isBlur: isBlur,
+                        blurRadius: blurRadius,
+                        screenPointsWidth: screenWidth
+                    )
+                }
             }
-        } else {
+        }
+
+        guard wallpaperRequestToken == requestToken else { return }
+        guard let cgImage = processedImage else {
+            applyCaptureFailureFallback(scale: scale)
+            return
+        }
+
+        wallpaperLayer.removeAllAnimations()
+        standbyWallpaperLayer.removeAllAnimations()
+
+        if !hasExistingContents {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            primaryWallpaperLayer.contents = cgImage
-            primaryWallpaperLayer.contentsScale = scale
-            primaryWallpaperLayer.frame = bounds
-            primaryWallpaperLayer.opacity = 1.0
-            secondaryWallpaperLayer.contents = nil
-            secondaryWallpaperLayer.opacity = 0.0
+            targetLayer.contents = cgImage
+            targetLayer.contentsScale = scale
+            targetLayer.opacity = 1.0
+            standbyWallpaperLayer.contents = nil
+            standbyWallpaperLayer.opacity = 0.0
             CATransaction.commit()
+        } else {
+            let oldLayer = wallpaperLayer
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetLayer.removeFromSuperlayer()
+            targetLayer.contents = cgImage
+            targetLayer.contentsScale = scale
+            targetLayer.frame = view.bounds
+            targetLayer.opacity = 1.0
+            oldLayer.opacity = 1.0
+            wallpaperContainerLayer.insertSublayer(targetLayer, above: oldLayer)
+            CATransaction.commit()
+
+            finalizeLayerSwap(oldLayer: oldLayer, newLayer: targetLayer, expectedToken: requestToken)
+        }
+
+        visualView?.removeFromSuperview()
+        visualView = nil
+    }
+
+    /// `0x10002f5d8` -> `0x10002fac4` -> `0x10002fddc`: asynchronous capture + CoreImage blur on `wallpaperQueue.async`,
+    /// followed by main-queue `0.36s` `.easeInEaseOut` `"wallpaperFadeIn"` cross-fade if `wallpaperLayer.contents != nil`.
+    private func updateWallpaperAsynchronously() {
+        guard let window = view.window, let screen = window.screen else {
+            applyCaptureFailureFallback(scale: resolveBackingScale())
+            return
+        }
+
+        wallpaperRequestToken += 1
+        let requestToken = wallpaperRequestToken
+        let scale = window.backingScaleFactor
+        let isBlur = appState.isBlurWallpaper
+        let blurRadius = Double(appState.wallpaperBlurRadius)
+        let hasExistingContents = (wallpaperLayer.contents != nil)
+        let targetLayer = hasExistingContents ? standbyWallpaperLayer : wallpaperLayer
+        let screenWidth = Double(screen.frame.width)
+
+        wallpaperQueue.async { [weak self] in
+            guard self != nil else { return }
+            var processedImage: CGImage?
+            autoreleasepool {
+                guard let captured = WallpaperPipeline251.captureWallpaper(for: screen) else {
+                    return
+                }
+                autoreleasepool {
+                    processedImage = WallpaperPipeline251.processWallpaperImage(
+                        captured,
+                        isBlur: isBlur,
+                        blurRadius: blurRadius,
+                        screenPointsWidth: screenWidth
+                    )
+                }
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.wallpaperRequestToken == requestToken else { return }
+                guard let cgImage = processedImage else {
+                    self.applyCaptureFailureFallback(scale: scale)
+                    return
+                }
+                self.applyWallpaperLayerContents(
+                    cgImage,
+                    scale: scale,
+                    targetLayer: targetLayer,
+                    crossFadeOverExisting: hasExistingContents,
+                    animated: true
+                )
+                self.visualView?.removeFromSuperview()
+                self.visualView = nil
+            }
         }
     }
 
-    private func finalizeLayerSwap(oldPrimary: CALayer, newPrimary: CALayer) {
+    /// `0x100030908` (`FUN_100030908`): applies rendered wallpaper `CGImage` and optionally runs `0.36s` `"wallpaperFadeIn"`.
+    private func applyWallpaperLayerContents(
+        _ cgImage: CGImage,
+        scale: CGFloat,
+        targetLayer: CALayer,
+        crossFadeOverExisting: Bool,
+        animated: Bool
+    ) {
+        wallpaperLayer.removeAllAnimations()
+        standbyWallpaperLayer.removeAllAnimations()
+
+        if !crossFadeOverExisting {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            targetLayer.contents = cgImage
+            targetLayer.contentsScale = scale
+            targetLayer.opacity = 1.0
+            standbyWallpaperLayer.contents = nil
+            standbyWallpaperLayer.opacity = 0.0
+            CATransaction.commit()
+            return
+        }
+
+        let oldLayer = wallpaperLayer
+        let expectedToken = wallpaperRequestToken
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        newPrimary.removeAllAnimations()
-        oldPrimary.removeAllAnimations()
-        oldPrimary.contents = nil
-        oldPrimary.opacity = 0.0
-        primaryWallpaperLayer = newPrimary
-        secondaryWallpaperLayer = oldPrimary
+        targetLayer.removeFromSuperlayer()
+        targetLayer.contents = cgImage
+        targetLayer.contentsScale = scale
+        targetLayer.frame = view.bounds
+        targetLayer.opacity = 1.0
+        oldLayer.opacity = 1.0
+        wallpaperContainerLayer.insertSublayer(targetLayer, above: oldLayer)
+        CATransaction.commit()
+
+        if animated {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = NSNumber(value: 0)
+            fade.toValue = NSNumber(value: 1)
+            fade.duration = 0.36
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self, weak oldLayer, weak targetLayer] in
+                guard let self = self,
+                      let oldLayer = oldLayer,
+                      let newLayer = targetLayer else { return }
+                self.finalizeLayerSwap(oldLayer: oldLayer, newLayer: newLayer, expectedToken: expectedToken)
+            }
+            targetLayer.add(fade, forKey: "wallpaperFadeIn")
+            CATransaction.commit()
+        } else {
+            finalizeLayerSwap(oldLayer: oldLayer, newLayer: targetLayer, expectedToken: expectedToken)
+        }
+    }
+
+    /// `0x100030ddc` & `0x100030f80`: swaps `wallpaperLayer` and `standbyWallpaperLayer` if `wallpaperRequestToken` still matches.
+    private func finalizeLayerSwap(oldLayer: CALayer, newLayer: CALayer, expectedToken: Int) {
+        guard wallpaperRequestToken == expectedToken, wallpaperLayer === oldLayer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        newLayer.removeAllAnimations()
+        oldLayer.removeAllAnimations()
+        oldLayer.contents = nil
+        oldLayer.opacity = 0.0
+        wallpaperLayer = newLayer
+        standbyWallpaperLayer = oldLayer
         CATransaction.commit()
     }
-    fileprivate var lastBlurRadius: CGFloat = -1
-    fileprivate var lastBackgroundType: BackgroundStyleType? = nil
+
+    /// `0x100031128` (`FUN_100031128`): clears both wallpaper layers and resets opacities/scales.
+    private func clearWallpaperLayers(scale: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wallpaperLayer.removeAllAnimations()
+        standbyWallpaperLayer.removeAllAnimations()
+        wallpaperLayer.contents = nil
+        standbyWallpaperLayer.contents = nil
+        wallpaperLayer.contentsScale = scale
+        standbyWallpaperLayer.contentsScale = scale
+        wallpaperLayer.opacity = 1.0
+        standbyWallpaperLayer.opacity = 0.0
+        CATransaction.commit()
+    }
+
+    /// `0x1000311e0` (`FUN_1000311e0`): clears wallpaper layers, removes `visualView`, and sets `view.layer.backgroundColor = .black`.
+    private func applyCaptureFailureFallback(scale: CGFloat) {
+        clearWallpaperLayers(scale: scale)
+        visualView?.removeFromSuperview()
+        visualView = nil
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let rootLayer = view.layer {
+            rootLayer.backgroundColor = NSColor.black.cgColor
+        }
+        CATransaction.commit()
+    }
+
+    /// `0x100030060` (`FUN_100030060`): attaches/updates `NSVisualEffectView` for `.fullScreen` + `.glassEffect`.
+    private func configureVisualEffectView(
+        material: NSVisualEffectView.Material,
+        blendingMode: NSVisualEffectView.BlendingMode
+    ) {
+        let effectView = visualView ?? NSVisualEffectView()
+        effectView.translatesAutoresizingMaskIntoConstraints = false
+        effectView.blendingMode = blendingMode
+        effectView.material = material
+        effectView.state = .active
+        if effectView.superview == nil {
+            view.addSubview(effectView)
+            NSLayoutConstraint.activate([
+                effectView.topAnchor.constraint(equalTo: view.topAnchor),
+                effectView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                effectView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                effectView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+        }
+        visualView = effectView
+    }
+
+    /// `0x100030390` (`FUN_100030390`): attaches/updates `NSGlassEffectView` (`style = 0`, `cornerRadius = 34.0`) for `.window` mode.
+    private func configureWindowGlassView() {
+        let targetGlassView: NSView
+        if let existing = glassView {
+            targetGlassView = existing
+        } else if let glassClass = NSClassFromString("NSGlassEffectView") as? NSView.Type {
+            targetGlassView = glassClass.init(frame: .zero)
+        } else {
+            let fallback = NSVisualEffectView()
+            fallback.blendingMode = .behindWindow
+            fallback.material = .hudWindow
+            fallback.state = .active
+            fallback.wantsLayer = true
+            fallback.layer?.cornerRadius = 34.0
+            fallback.layer?.masksToBounds = true
+            targetGlassView = fallback
+        }
+
+        targetGlassView.translatesAutoresizingMaskIntoConstraints = false
+        let styleSel = NSSelectorFromString("setStyle:")
+        if targetGlassView.responds(to: styleSel) {
+            typealias SetStyleIMP = @convention(c) (AnyObject, Selector, Int) -> Void
+            let imp = unsafeBitCast(targetGlassView.method(for: styleSel), to: SetStyleIMP.self)
+            imp(targetGlassView, styleSel, 0)
+        }
+        let cornerSel = NSSelectorFromString("setCornerRadius:")
+        if targetGlassView.responds(to: cornerSel) {
+            typealias SetCornerRadiusIMP = @convention(c) (AnyObject, Selector, CGFloat) -> Void
+            let imp = unsafeBitCast(targetGlassView.method(for: cornerSel), to: SetCornerRadiusIMP.self)
+            imp(targetGlassView, cornerSel, 34.0)
+        }
+        if ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)) {
+            let tintSel = NSSelectorFromString("setTintColor:")
+            if targetGlassView.responds(to: tintSel) {
+                typealias SetTintColorIMP = @convention(c) (AnyObject, Selector, NSColor) -> Void
+                let imp = unsafeBitCast(targetGlassView.method(for: tintSel), to: SetTintColorIMP.self)
+                imp(targetGlassView, tintSel, Self.windowGlassTintColor)
+            }
+        }
+
+        if targetGlassView.superview == nil {
+            view.addSubview(targetGlassView)
+            NSLayoutConstraint.activate([
+                targetGlassView.topAnchor.constraint(equalTo: view.topAnchor),
+                targetGlassView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                targetGlassView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                targetGlassView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+        }
+        glassView = targetGlassView
+    }
 }
 
-public struct WallpaperBackdropRepresentable: NSViewRepresentable {
-    public var blurRadius: CGFloat
-    public var backgroundType: BackgroundStyleType
+public struct BackgroundViewControllerRepresentable: NSViewControllerRepresentable {
+    public let controller: BackgroundViewController
 
-    public func makeNSView(context: Context) -> WallpaperBackdropNSView {
-        let view = WallpaperBackdropNSView(frame: .zero)
-        view.autoresizingMask = [.width, .height]
-        view.lastBlurRadius = blurRadius
-        view.lastBackgroundType = backgroundType
-        if WallpaperBackdropController.shared.backdropView == nil {
-            WallpaperBackdropController.shared.backdropView = view
-        }
-        return view
+    public init(controller: BackgroundViewController) {
+        self.controller = controller
     }
 
-    public func updateNSView(_ nsView: WallpaperBackdropNSView, context: Context) {
-        if WallpaperBackdropController.shared.backdropView !== nsView {
-            WallpaperBackdropController.shared.backdropView = nsView
-        }
-        if nsView.lastBlurRadius != blurRadius || nsView.lastBackgroundType != backgroundType {
-            nsView.lastBlurRadius = blurRadius
-            nsView.lastBackgroundType = backgroundType
-            let screen = LaunchpadWindowController.shared.currentTargetScreen()
-            WallpaperBackdropController.shared.refreshWallpaper(for: screen, synchronous: false, animated: false)
-        }
+    public func makeNSViewController(context: Context) -> BackgroundViewController {
+        controller
     }
+
+    public func updateNSViewController(_ nsViewController: BackgroundViewController, context: Context) {}
 }
 
 /// Replicates `AlwaysKeyPanel` from LaunchOS binary (`LaunchpadWindowController.swift`)
@@ -524,6 +755,24 @@ public final class PagerInteractionState: ObservableObject {
     @Published public var transitionScale: CGFloat = 1.0
     @Published public var transitionOpacity: Double = 1.0
     @Published public var screenLayoutRevision: UInt64 = 0
+    var blankAreaDrag: BlankAreaDragSession?
+    var reboundTapDeadline: TimeInterval = 0
+
+    func beginPageRebound() {
+        reboundTapDeadline = ProcessInfo.processInfo.systemUptime + 0.5
+    }
+
+    var blankAreaPointerID: UUID?
+
+    public func cancelBlankAreaDrag() {
+        blankAreaPointerID = nil
+        guard blankAreaDrag != nil else { return }
+        blankAreaDrag = nil
+        isDragging = false
+        dragOffset = 0
+        LaunchpadDragSession.shared.endMarqueeSelection()
+    }
+
     private init() {}
 }
 
@@ -806,12 +1055,13 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     private static let hiddenForegroundScale: CGFloat = 1.05
 
     public private(set) var panel: AlwaysKeyPanel?
+    public private(set) var backgroundViewController: BackgroundViewController?
     public private(set) var isVisible: Bool = false
     public private(set) var transitionState: WindowTransitionState = .idle
     private var animationGeneration: UInt64 = 0
     private var lastShowDate: Date = .distantPast
     private var lastHideDate: Date = .distantPast
-    private var desktopWallpaperImage: NSImage?
+    private var lastConfiguredDisplayMode: DisplayMode?
     /// Observed at `0x100010ee4`–`0x1000124f4`: `screenObserver` & cached `screenInfo: (count: Int, visibleFrame: CGRect)`
     private var screenObserver: NSObjectProtocol?
     private var preferencesObserver: NSObjectProtocol?
@@ -819,8 +1069,8 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
     private override init() {
         super.init()
-        let initialScreen = targetScreen()
-        screenInfo = (NSScreen.screens.count, initialScreen.visibleFrame)
+        let initialScreen = resolveTargetScreen()
+        screenInfo = (NSScreen.screens.count, initialScreen?.visibleFrame ?? .zero)
 
         // Observe `NSApplication.didChangeScreenParametersNotification` (`0x100010ee4`–`0x1000124f4`)
         screenObserver = NotificationCenter.default.addObserver(
@@ -879,7 +1129,10 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     /// when changed, updates `screenInfo`, re-computes window & surface frames, triggers layout, and restarts `HotCornersMonitor`.
     private func handleScreenParametersChanged() {
         let newCount = NSScreen.screens.count
-        let activeScreen = panel?.screen ?? targetScreen()
+        guard let activeScreen = panel?.screen ?? resolveTargetScreen() else {
+            screenInfo = (newCount, .zero)
+            return
+        }
         let newVisibleFrame = activeScreen.visibleFrame
         if screenInfo.count == newCount && screenInfo.visibleFrame == newVisibleFrame {
             return
@@ -887,30 +1140,40 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         screenInfo = (newCount, newVisibleFrame)
         PagerInteractionState.shared.screenLayoutRevision &+= 1
 
-        if let panel = panel {
-            let screen = targetScreen()
+        if let panel = panel, let screen = resolveTargetScreen() {
             let mode = AppState.shared.displayMode
             let rect = windowFrame(for: screen, mode: mode)
             panel.level = windowLevel(for: mode)
+            panel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
             panel.hasShadow = false
             panel.setFrame(rect, display: true, animate: false)
             panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
             panel.contentView?.needsLayout = true
             panel.contentView?.layoutSubtreeIfNeeded()
-            if isVisible {
-                WallpaperBackdropController.shared.refreshWallpaper(for: screen, synchronous: false, animated: false)
-            }
         }
         HotCornersMonitor.shared.start()
     }
 
-    public func setupWindowIfNeeded() {
-        guard panel == nil else { return }
-        let screen = targetScreen()
-        let mode = AppState.shared.displayMode
-        let rect = windowFrame(for: screen, mode: mode)
-        screenInfo = (NSScreen.screens.count, screen.visibleFrame)
+    public static func desiredCollectionBehavior(for mode: DisplayMode) -> NSWindow.CollectionBehavior {
+        switch mode {
+        case .fullScreen:
+            return [.moveToActiveSpace, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle, .transient]
+        case .window:
+            return [.moveToActiveSpace, .transient, .ignoresCycle]
+        }
+    }
 
+    public static func shouldTreatAsActivelyPresented(
+        isVisible: Bool,
+        panelIsVisible: Bool,
+        isOnActiveSpace: Bool,
+        alphaValue: CGFloat,
+        transitionState: WindowTransitionState
+    ) -> Bool {
+        isVisible && panelIsVisible && isOnActiveSpace && alphaValue >= 0.05 && transitionState != .hiding
+    }
+
+    private func makePanel(rect: NSRect, mode: DisplayMode) -> AlwaysKeyPanel {
         let styleMask: NSWindow.StyleMask = [.borderless, .fullSizeContentView]
         let newPanel = AlwaysKeyPanel(
             contentRect: rect,
@@ -928,11 +1191,16 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         newPanel.titleVisibility = .hidden
         newPanel.titlebarAppearsTransparent = true
         newPanel.isMovable = false
-        newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        newPanel.level = windowLevel(for: mode)
+        newPanel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
         newPanel.acceptsMouseMovedEvents = true
         newPanel.delegate = self
 
-        let rootView = LaunchpadRootView()
+        let bgVC = BackgroundViewController()
+        self.backgroundViewController = bgVC
+        self.lastConfiguredDisplayMode = mode
+
+        let rootView = LaunchpadRootView(backgroundViewController: bgVC)
             .ignoresSafeArea(.all)
         let hostingView = ScrollWheelInterceptingHostingView(rootView: rootView)
         hostingView.frame = NSRect(origin: .zero, size: rect.size)
@@ -941,28 +1209,50 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             hostingView.sizingOptions = []
         }
         newPanel.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        return newPanel
+    }
 
-        self.panel = newPanel
+    public func setupWindowIfNeeded() {
+        guard panel == nil, let screen = resolveTargetScreen() else { return }
+        let mode = AppState.shared.displayMode
+        let rect = windowFrame(for: screen, mode: mode)
+        screenInfo = (NSScreen.screens.count, screen.visibleFrame)
+        self.panel = makePanel(rect: rect, mode: mode)
     }
 
     public func reconfigureWindowMode(animate: Bool = true) {
-        guard let panel = panel else { return }
-        let screen = targetScreen()
+        guard let panel = panel, let screen = resolveTargetScreen() else { return }
         let mode = AppState.shared.displayMode
+        let modeChanged = (lastConfiguredDisplayMode != mode)
+        lastConfiguredDisplayMode = mode
         let rect = windowFrame(for: screen, mode: mode)
         screenInfo = (NSScreen.screens.count, screen.visibleFrame)
         PagerInteractionState.shared.screenLayoutRevision &+= 1
 
         panel.hasShadow = false
         panel.level = windowLevel(for: mode)
+        panel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
         panel.setFrame(rect, display: true, animate: animate)
         panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
         panel.contentView?.needsLayout = true
         panel.contentView?.layoutSubtreeIfNeeded()
+
+        // Replicates `0x100042ce0`: updateDisplayMode calls `backgroundVC.updateBackground(immediately: false)`
+        if modeChanged {
+            backgroundViewController?.updateBackground(immediately: false)
+        }
     }
 
     public func toggle() {
-        if isVisible {
+        if let panel = panel,
+           Self.shouldTreatAsActivelyPresented(
+               isVisible: isVisible,
+               panelIsVisible: panel.isVisible,
+               isOnActiveSpace: panel.isOnActiveSpace,
+               alphaValue: panel.alphaValue,
+               transitionState: transitionState
+           ) {
             hide()
         } else {
             show()
@@ -970,40 +1260,78 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show() {
-        setupWindowIfNeeded()
-        guard let panel = panel else { return }
-        if isVisible && transitionState == .showing {
+        guard let screen = resolveTargetScreen() else {
+            windowLogger.warning("show() skipped: no NSScreen available.")
             return
+        }
+        setupWindowIfNeeded()
+        guard var panel = self.panel else { return }
+        if isVisible {
+            if Self.shouldTreatAsActivelyPresented(
+                isVisible: true,
+                panelIsVisible: panel.isVisible,
+                isOnActiveSpace: panel.isOnActiveSpace,
+                alphaValue: panel.alphaValue,
+                transitionState: transitionState
+            ) {
+                // A reopen request may still need to bring the panel forward,
+                // but must not restart an already visible foreground at alpha 0.
+                NSApp.activate(ignoringOtherApps: true)
+                panel.makeKeyAndOrderFront(nil)
+                panel.orderFrontRegardless()
+                return
+            }
+            windowLogger.warning(
+                "Resetting stale visibility state (panel.isVisible=\(panel.isVisible), isOnActiveSpace=\(panel.isOnActiveSpace), alpha=\(panel.alphaValue))."
+            )
+            isVisible = false
+            transitionState = .idle
+            if panel.isVisible && !panel.isOnActiveSpace {
+                panel.orderOut(nil)
+            }
         }
 
         let appMgr = ApplicationManager.shared
         let pager = PagerInteractionState.shared
-        if !panel.isVisible,
-           let delay = AppState.shared.returnToHome.seconds,
-           Date().timeIntervalSince(lastHideDate) >= delay {
-            AppState.shared.currentPage = 0
-            appMgr.openedFolderID = nil
-            appMgr.currentSearchQuery = ""
-            appMgr.isUninstallJiggleMode = false
-            appMgr.selectedGroupIDs.removeAll()
+        // Restoring a hidden window is a state reset, not a folder-close or
+        // page-change animation. Disable implicit animations as well.
+        var restoration = Transaction(animation: nil)
+        restoration.disablesAnimations = true
+        withTransaction(restoration) {
+            if !panel.isVisible,
+               let delay = AppState.shared.returnToHome.seconds,
+               Date().timeIntervalSince(lastHideDate) >= delay {
+                AppState.shared.currentPage = 0
+                appMgr.openedFolderID = nil
+                appMgr.currentSearchQuery = ""
+                appMgr.isUninstallJiggleMode = false
+                appMgr.selectedGroupIDs.removeAll()
+                appMgr.inlineRenamingGroupID = nil
+                appMgr.inlineRenamingFolderAppID = nil
+            }
+            pager.reboundTapDeadline = 0
+            pager.cancelBlankAreaDrag()
+            pager.dragOffset = 0
+            pager.isDragging = false
         }
-        pager.dragOffset = 0
-        pager.isDragging = false
 
-        captureCurrentWallpaper()
-        let screen = targetScreen()
         let mode = AppState.shared.displayMode
+        lastConfiguredDisplayMode = mode
         let rect = windowFrame(for: screen, mode: mode)
         screenInfo = (NSScreen.screens.count, screen.visibleFrame)
         pager.screenLayoutRevision &+= 1
 
+        if panel.isVisible && !panel.isOnActiveSpace {
+            panel.orderOut(nil)
+        }
+        panel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
         panel.level = windowLevel(for: mode)
         panel.hasShadow = false
         panel.setFrame(rect, display: true)
         panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
 
         // Compute current alpha and proportional duration `0.24 * (1.0 - currentAlpha)` (`0x1000155d0` / `0x100015a68`)
-        let wasVisible = panel.isVisible && transitionState == .hiding
+        let wasVisible = panel.isVisible && panel.isOnActiveSpace && transitionState == .hiding
         let startAlpha: CGFloat = wasVisible ? max(0.0, min(1.0, panel.alphaValue)) : 0.0
         let duration = max(0.06, Self.baseTransitionDuration * Double(1.0 - startAlpha))
 
@@ -1015,13 +1343,46 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
 
         if !wasVisible {
             panel.alphaValue = 0.0
-            pager.transitionScale = Self.hiddenForegroundScale
-            pager.transitionOpacity = 0.0
+            withTransaction(restoration) {
+                pager.transitionScale = Self.hiddenForegroundScale
+                pager.transitionOpacity = 0.0
+            }
+            // Commit the restored folder/page and hidden foreground before
+            // issuing the animated target values in the next transaction.
+            panel.contentView?.layoutSubtreeIfNeeded()
+            // Replicates `0x1000423c8`: `if window == nil || !window.isVisible { configureFrame(); backgroundVC.updateBackground(immediately: true) }`
+            backgroundViewController?.updateBackground(immediately: true)
         }
 
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
+
+        if !panel.isOnActiveSpace {
+            panel.orderOut(nil)
+            panel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.orderFrontRegardless()
+        }
+
+        if !panel.isOnActiveSpace {
+            windowLogger.warning("Panel \(panel.windowNumber) remained off active Space; rebuilding panel.")
+            let rebuilt = makePanel(rect: rect, mode: mode)
+            rebuilt.alphaValue = wasVisible ? startAlpha : 0.0
+            rebuilt.contentView?.layoutSubtreeIfNeeded()
+            backgroundViewController?.updateBackground(immediately: true)
+            panel.delegate = nil
+            panel.orderOut(nil)
+            panel.close()
+            self.panel = rebuilt
+            panel = rebuilt
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.orderFrontRegardless()
+        }
+
+        let targetPanel = panel
 
         // Animate foreground scale `1.05 -> 1.0` & opacity `0.0 -> 1.0` (`0x100015d78`..`0x100015f70`)
         withAnimation(.easeOut(duration: duration)) {
@@ -1034,17 +1395,20 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             context.allowsImplicitAnimation = true
-            panel.animator().alphaValue = 1.0
+            targetPanel.animator().alphaValue = 1.0
         }, completionHandler: { [weak self] in
             guard let self = self,
+                  self.panel === targetPanel,
                   self.transitionState == .showing,
                   self.animationGeneration == capturedGen else { return }
             self.transitionState = .idle
-            panel.alphaValue = 1.0
+            targetPanel.alphaValue = 1.0
         })
     }
 
     public func hide(completion: (() -> Void)? = nil) {
+        LaunchpadDragSession.shared.cancelDrag()
+
         guard let panel = panel, (isVisible || transitionState == .showing) else {
             completion?()
             return
@@ -1062,6 +1426,8 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         lastHideDate = Date()
 
         ApplicationManager.shared.isUninstallJiggleMode = false
+        pager.reboundTapDeadline = 0
+        pager.cancelBlankAreaDrag()
         pager.dragOffset = 0
         pager.isDragging = false
 
@@ -1090,6 +1456,9 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        guard (notification.object as AnyObject?) === panel else { return }
+        LaunchpadDragSession.shared.cancelDrag()
+        PagerInteractionState.shared.cancelBlankAreaDrag()
         guard Date().timeIntervalSince(lastShowDate) > 0.5 else { return }
         let uninstallerVisible = UninstallWindowController.shared.window?.isVisible ?? false
         let prefsVisible = PreferencesWindowController.shared.window?.isVisible ?? false
@@ -1097,10 +1466,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         if isVisible && !uninstallerVisible && !prefsVisible && !reorgVisible && !NSApp.isActive {
             hide()
         }
-    }
-
-    public var currentWallpaper: NSImage? {
-        desktopWallpaperImage
     }
 
     private func windowLevel(for mode: DisplayMode) -> NSWindow.Level {
@@ -1117,11 +1482,6 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func captureCurrentWallpaper() {
-        let screen = targetScreen()
-        WallpaperBackdropController.shared.refreshWallpaper(for: screen, synchronous: true, animated: false)
-    }
-
     public func currentTargetScreen() -> NSScreen {
         if let panelScreen = panel?.screen {
             return panelScreen
@@ -1129,30 +1489,30 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         return targetScreen()
     }
 
-    /// Replicates `LaunchpadWindowController.resolveTargetScreen()` (`0x10002beac` & `0x10002bbe8`)
-    public func targetScreen() -> NSScreen {
+    public func resolveTargetScreen() -> NSScreen? {
         let screens = NSScreen.screens
         guard let fallback = NSScreen.main ?? screens.first else {
-            return NSScreen.screens[0]
+            return nil
         }
         switch AppState.shared.showOn {
         case .primary:
-            // `0x10002bee0`: `NSScreen.screens.first`
             return screens.first ?? fallback
         case .active:
-            // `0x10002bf34`: `NSScreen.main ?? NSScreen.screens.first`
             return NSScreen.main ?? screens.first ?? fallback
         case .cursor:
-            // `0x10002bf60`: Screen containing `NSEvent.mouseLocation`
             let mouseLoc = NSEvent.mouseLocation
             return screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? fallback
         case .dock:
-            // `0x10002bbe8`: Screen containing the macOS Dock (detected via `visibleFrame` vs `frame` Dock insets)
             if let dockScreen = Self.resolveDockScreen(from: screens) {
                 return dockScreen
             }
             return fallback
         }
+    }
+
+    /// Replicates `LaunchpadWindowController.resolveTargetScreen()` (`0x10002beac` & `0x10002bbe8`)
+    public func targetScreen() -> NSScreen {
+        resolveTargetScreen() ?? NSScreen.main ?? NSScreen.screens[0]
     }
 
     /// Replicates `0x10002bbe8`: Finds the screen where `visibleFrame` is inset at bottom/left/right by the Dock
@@ -1195,6 +1555,7 @@ public final class ScrollWheelInterceptingHostingView<Content: View>: NSHostingV
     private var gestureHasTurnedPage: Bool = false
 
     public override func scrollWheel(with event: NSEvent) {
+        guard PagerInteractionState.shared.blankAreaDrag == nil else { return }
         super.scrollWheel(with: event)
 
         let state = AppState.shared
@@ -1234,6 +1595,7 @@ public final class ScrollWheelInterceptingHostingView<Content: View>: NSHostingV
 
                 let triggerThreshold: CGFloat = 46.0
                 if accumulatedDelta < -triggerThreshold && state.currentPage < totalPages - 1 {
+                    pager.beginPageRebound()
                     gestureHasTurnedPage = true
                     pager.isDragging = false
                     let nextPage = state.currentPage + 1
@@ -1243,6 +1605,7 @@ public final class ScrollWheelInterceptingHostingView<Content: View>: NSHostingV
                     }
                     LaunchpadDragSession.shared.handlePageSwitchDuringDrag(to: nextPage)
                 } else if accumulatedDelta > triggerThreshold && state.currentPage > 0 {
+                    pager.beginPageRebound()
                     gestureHasTurnedPage = true
                     pager.isDragging = false
                     let nextPage = state.currentPage - 1
@@ -1255,6 +1618,7 @@ public final class ScrollWheelInterceptingHostingView<Content: View>: NSHostingV
 
             case .ended, .cancelled:
                 if !gestureHasTurnedPage {
+                    if accumulatedDelta != 0 { pager.beginPageRebound() }
                     let commitThreshold: CGFloat = 18.0
                     let targetPage: Int
                     if accumulatedDelta < -commitThreshold && state.currentPage < totalPages - 1 {
@@ -1376,7 +1740,9 @@ public final class LaunchpadDragSession: ObservableObject {
     @Published public var marqueeStartPoint: CGPoint = .zero
     @Published public var marqueeCurrentPoint: CGPoint = .zero
 
+    private var sessionGeneration = 0
     private var longPressWorkItem: DispatchWorkItem? = nil
+    private var pressActivation = PressActivationState()
     private var reorderHoverWorkItem: DispatchWorkItem? = nil
     private var mergeHoverWorkItem: DispatchWorkItem? = nil
     private var edgeFlipWorkItem: DispatchWorkItem? = nil
@@ -1400,7 +1766,8 @@ public final class LaunchpadDragSession: ObservableObject {
             guard (self.isDragging || self.pressedItemID != nil), !self.isCommittingDrop else {
                 return event
             }
-            guard self.containerSize.height > 0 else { return event }
+            guard self.containerSize.height > 0,
+                  event.window === LaunchpadWindowController.shared.panel else { return event }
 
             // Convert NSWindow bottom-left coordinates into top-left `surfaceView` (`"LaunchpadRootSpace"`) coordinates
             let winPoint = event.locationInWindow
@@ -1513,30 +1880,32 @@ public final class LaunchpadDragSession: ObservableObject {
         folderApp: LaunchpadApp? = nil,
         startLocation: CGPoint = .zero
     ) {
-        if let group = group {
-            activePressGroup = group
-        }
-        if let folder = folder {
-            activePressFolder = folder
-        }
-        if let folderApp = folderApp {
-            activePressFolderApp = folderApp
-        }
-        if startLocation != .zero {
-            pressStartLocation = startLocation
-        }
         guard pressedItemID != itemID, !isDragging else { return }
+        activePressGroup = group
+        activePressFolder = folder
+        activePressFolderApp = folderApp
+        pressStartLocation = startLocation
         pressedItemID = itemID
+        pressActivation.begin()
         longPressWorkItem?.cancel()
+        guard !ApplicationManager.shared.isUninstallJiggleMode,
+              !NSEvent.modifierFlags.contains(.command) else { return }
+        let generation = sessionGeneration
         let work = DispatchWorkItem { [weak self] in
+            guard self?.sessionGeneration == generation else { return }
             guard let self = self, !self.isDragging, self.pressedItemID == itemID else { return }
+            self.pressActivation.longPressFired()
             withAnimation(.spring(response: 0.26, dampingFraction: 0.68)) {
                 ApplicationManager.shared.isUninstallJiggleMode = true
             }
         }
         longPressWorkItem = work
-        // Observed at `0x10015d238`: `0.55s` (`0x3fe199999999999a`) long press enters uninstall jiggle mode
+        // Long-press scheduling is rechecked against build 505; see REA-INTERACTION-2026-11-10.md.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
+    }
+
+    public func consumePressClick() -> Bool {
+        pressActivation.consumeClick()
     }
 
     public func cancelPress() {
@@ -1592,6 +1961,7 @@ public final class LaunchpadDragSession: ObservableObject {
         let state = AppState.shared
 
         if !isDragging {
+            guard !appManager.isImporting else { return }
             cancelPress()
             // Observed at `0x10010f7c4`: Dragging is only allowed in `.custom` sort mode
             guard state.sortBy == .custom, appManager.currentSearchQuery.isEmpty else {
@@ -1600,6 +1970,8 @@ public final class LaunchpadDragSession: ObservableObject {
             }
 
             activePressGroup = group
+            sessionGeneration &+= 1
+            appManager.beginDragLayout()
             isDragging = true
             isCommittingDrop = false
             dropCommitScale = 1.06
@@ -1658,10 +2030,13 @@ public final class LaunchpadDragSession: ObservableObject {
                 dropCommitScale = 0.28
             }
             let idsToMerge = draggedGroupIDs
+            let generation = sessionGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                guard self.sessionGeneration == generation, self.isCommittingDrop else { return }
                 withAnimation(.easeInOut(duration: 0.28)) {
                     appManager.mergeGroups(draggedIDs: idsToMerge, intoTargetID: mergeTargetID)
                 }
+                appManager.commitDragLayout()
                 self.resetDragState()
             }
         } else {
@@ -1688,7 +2063,7 @@ public final class LaunchpadDragSession: ObservableObject {
                     appManager.reorderGroup(draggedID: otherID, targetID: firstID, insertAfter: true, save: false)
                 }
             }
-            appManager.saveLayoutToCoreData()
+            appManager.commitDragLayout()
             refreshCurrentPageSlotFrames()
 
             let resolvedRect: CGRect? = {
@@ -1710,7 +2085,9 @@ public final class LaunchpadDragSession: ObservableObject {
                     cursorLocation = CGPoint(x: slotRect.midX, y: slotRect.midY)
                     dropCommitScale = 1.0
                 }
+                let generation = sessionGeneration
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                    guard self.sessionGeneration == generation else { return }
                     self.resetDragState()
                 }
             } else {
@@ -1726,6 +2103,7 @@ public final class LaunchpadDragSession: ObservableObject {
         let state = AppState.shared
 
         if !isDragging {
+            guard !appManager.isImporting else { return }
             cancelPress()
             guard state.sortBy == .custom else {
                 appManager.showStatusToast("仅在“自定义”排序模式下支持拖拽调整位置")
@@ -1733,6 +2111,8 @@ public final class LaunchpadDragSession: ObservableObject {
             }
             activePressFolder = folder
             activePressFolderApp = app
+            sessionGeneration &+= 1
+            appManager.beginDragLayout()
             isDragging = true
             isCommittingDrop = false
             dropCommitScale = 1.06
@@ -1805,7 +2185,7 @@ public final class LaunchpadDragSession: ObservableObject {
         }
         reorderHoverWorkItem?.cancel()
         lastReorderTargetKey = nil
-        ApplicationManager.shared.saveLayoutToCoreData()
+        ApplicationManager.shared.commitDragLayout()
 
         if let appID = draggedFolderApp?.id, let slotRect = openedFolderAppFrames[appID] {
             isCommittingDrop = true
@@ -1813,7 +2193,9 @@ public final class LaunchpadDragSession: ObservableObject {
                 cursorLocation = CGPoint(x: slotRect.midX, y: slotRect.midY)
                 dropCommitScale = 1.0
             }
+            let generation = sessionGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                guard self.sessionGeneration == generation else { return }
                 self.resetDragState()
             }
         } else {
@@ -1827,7 +2209,9 @@ public final class LaunchpadDragSession: ObservableObject {
         edgeFlipWorkItem?.cancel()
         guard direction != 0 else { return }
 
+        let generation = sessionGeneration
         let work = DispatchWorkItem { [weak self] in
+            guard self?.sessionGeneration == generation else { return }
             guard let self = self, self.isDragging, !self.isCommittingDrop, self.activeEdgeDirection == direction else { return }
             let appManager = ApplicationManager.shared
             let state = AppState.shared
@@ -1956,7 +2340,9 @@ public final class LaunchpadDragSession: ObservableObject {
                 if mergeTargetGroupID != target.id && pendingMergeCandidateID != target.id {
                     pendingMergeCandidateID = target.id
                     mergeHoverWorkItem?.cancel()
+                    let generation = sessionGeneration
                     let mergeWork = DispatchWorkItem { [weak self] in
+                        guard self?.sessionGeneration == generation else { return }
                         guard let self = self, self.isDragging, self.pendingMergeCandidateID == target.id else { return }
                         withAnimation(.easeInOut(duration: 0.18)) {
                             self.mergeTargetGroupID = target.id
@@ -1978,7 +2364,9 @@ public final class LaunchpadDragSession: ObservableObject {
                 if lastReorderTargetKey != key {
                     lastReorderTargetKey = key
                     reorderHoverWorkItem?.cancel()
+                    let generation = sessionGeneration
                     let work = DispatchWorkItem { [weak self] in
+                        guard self?.sessionGeneration == generation else { return }
                         guard let self = self, self.isDragging else { return }
                         // Observed at `0x10010d830`: `0.36s` `CAMediaTimingFunction(name: .easeInEaseOut)`
                         withAnimation(.easeInOut(duration: 0.36)) {
@@ -2016,7 +2404,9 @@ public final class LaunchpadDragSession: ObservableObject {
                     if lastReorderTargetKey != key {
                         lastReorderTargetKey = key
                         reorderHoverWorkItem?.cancel()
+                        let generation = sessionGeneration
                         let work = DispatchWorkItem { [weak self] in
+                            guard self?.sessionGeneration == generation else { return }
                             guard let self = self, self.isDragging else { return }
                             withAnimation(.easeInOut(duration: 0.36)) {
                                 appManager.moveGroupToEndOfPage(
@@ -2061,7 +2451,9 @@ public final class LaunchpadDragSession: ObservableObject {
             if lastReorderTargetKey != key {
                 lastReorderTargetKey = key
                 reorderHoverWorkItem?.cancel()
+                let generation = sessionGeneration
                 let work = DispatchWorkItem { [weak self] in
+                    guard self?.sessionGeneration == generation else { return }
                     guard let self = self, self.isDragging else { return }
                     withAnimation(.easeInOut(duration: 0.36)) {
                         appManager.reorderAppInFolder(
@@ -2088,7 +2480,9 @@ public final class LaunchpadDragSession: ObservableObject {
                 if lastReorderTargetKey != key {
                     lastReorderTargetKey = key
                     reorderHoverWorkItem?.cancel()
+                    let generation = sessionGeneration
                     let work = DispatchWorkItem { [weak self] in
+                        guard self?.sessionGeneration == generation else { return }
                         guard let self = self, self.isDragging else { return }
                         withAnimation(.easeInOut(duration: 0.36)) {
                             appManager.moveAppToEndOfFolder(folderID: folderID, draggedAppID: draggedAppID, save: false)
@@ -2141,7 +2535,15 @@ public final class LaunchpadDragSession: ObservableObject {
         }
     }
 
+    public func cancelDrag() {
+        ApplicationManager.shared.cancelDragLayout()
+        resetDragState()
+    }
+
     public func resetDragState() {
+        sessionGeneration &+= 1
+        pressActivation.cancel()
+
         reorderHoverWorkItem?.cancel()
         mergeHoverWorkItem?.cancel()
         edgeFlipWorkItem?.cancel()
@@ -2283,7 +2685,14 @@ public struct LaunchpadRootView: View {
     @ObservedObject var appManager = ApplicationManager.shared
     @ObservedObject var pager = PagerInteractionState.shared
     @ObservedObject var dragSession = LaunchpadDragSession.shared
+    public let backgroundViewController: BackgroundViewController
     @FocusState private var isSearchFocused: Bool
+
+    public init(
+        backgroundViewController: BackgroundViewController = LaunchpadWindowController.shared.backgroundViewController ?? BackgroundViewController()
+    ) {
+        self.backgroundViewController = backgroundViewController
+    }
 
     public var body: some View {
         GeometryReader { geo in
@@ -2310,9 +2719,7 @@ public struct LaunchpadRootView: View {
                     // Transparent outer 5% scale headroom area (`ceil(innerSize * 1.05)` from `0x1000195b8`)
                     Color.clear
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            handleBlankAreaTap()
-                        }
+                        .overlay(blankPointerSurface)
                 }
 
                 // `surfaceView` (`0x100019e18`: fills screen in `.fullScreen`, or `innerSize` with `cornerRadius = 30.0` in `.window`)
@@ -2323,9 +2730,7 @@ public struct LaunchpadRootView: View {
                         .clipped()
                         .opacity(pager.transitionOpacity)
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            handleBlankAreaTap()
-                        }
+                        .overlay(blankPointerSurface)
 
                     // 2. Safe-Area Content (`safeFrame` inset by Notch / MenuBar / Dock from `0x10010153c`–`0x1001018e0`)
                     VStack(spacing: 0) {
@@ -2500,10 +2905,12 @@ public struct LaunchpadRootView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .onChange(of: metrics) { _, newMetrics in
+                pager.cancelBlankAreaDrag()
                 dragSession.containerSize = newMetrics.surfaceSize
                 dragSession.currentMetrics = newMetrics
             }
             .onChange(of: pageCount) { _, newPageCount in
+                pager.cancelBlankAreaDrag()
                 if state.currentPage >= newPageCount {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                         state.currentPage = max(0, newPageCount - 1)
@@ -2519,6 +2926,86 @@ public struct LaunchpadRootView: View {
             }
         }
         .ignoresSafeArea(.all)
+        .onChange(of: appManager.currentSearchQuery) { _, _ in pager.cancelBlankAreaDrag() }
+        .onChange(of: appManager.openedFolderID) { _, _ in pager.cancelBlankAreaDrag() }
+        .onChange(of: state.browsingStyle) { _, _ in pager.cancelBlankAreaDrag() }
+        .onChange(of: state.currentPage) { _, page in
+            // A delayed page notification must not cancel a new press that
+            // already began on the destination page.
+            if let session = pager.blankAreaDrag, session.initialPage != page {
+                pager.cancelBlankAreaDrag()
+            }
+        }
+        .onDisappear { pager.cancelBlankAreaDrag() }
+    }
+
+    private var blankPointerSurface: BlankAreaPointerSurface {
+        BlankAreaPointerSurface(reboundDeadline: {
+            let eligible = LaunchpadWindowController.shared.isVisible
+                && state.browsingStyle == .paged && appManager.currentSearchQuery.isEmpty
+                && !pager.isDragging && pager.blankAreaDrag == nil
+                && !dragSession.isDragging && !dragSession.isCommittingDrop && dragSession.pressedItemID == nil
+                && appManager.openedFolderID == nil && !appManager.isUninstallJiggleMode
+                && appManager.selectedGroupIDs.isEmpty && appManager.inlineRenamingGroupID == nil
+                && appManager.inlineRenamingFolderAppID == nil
+            return eligible && pager.reboundTapDeadline > 0 ? pager.reboundTapDeadline : nil
+        }, dismissOnReboundTap: { LaunchpadWindowController.shared.hide() }, onEvent: handleBlankAreaPointer)
+    }
+
+    private func handleBlankAreaPointer(_ event: BlankAreaPointerSurface.Event) {
+        if event.phase == .cancelled {
+            guard pager.blankAreaPointerID == event.id else { return }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.88)) {
+                pager.cancelBlankAreaDrag()
+            }
+            return
+        }
+        if event.phase == .began {
+            pager.cancelBlankAreaDrag()
+            guard !dragSession.isDragging, !dragSession.isCommittingDrop,
+                  dragSession.pressedItemID == nil else { return }
+            let pageCount = max(1, appManager.totalPages)
+            pager.blankAreaPointerID = event.id
+            pager.blankAreaDrag = BlankAreaDragSession(
+                initialPage: min(max(0, state.currentPage), pageCount - 1),
+                pageCount: pageCount,
+                width: max(1, dragSession.currentMetrics?.safeFrame.width ?? dragSession.containerSize.width),
+                allowsPaging: state.browsingStyle == .paged && appManager.currentSearchQuery.isEmpty
+                    && appManager.openedFolderID == nil,
+                selects: NSEvent.modifierFlags.contains(.command) && appManager.openedFolderID == nil
+            )
+        }
+        guard pager.blankAreaPointerID == event.id, var session = pager.blankAreaDrag else { return }
+        // AppKit points use a fixed window coordinate space, with Y increasing up.
+        let translation = CGSize(width: event.location.x - event.start.x,
+                                 height: event.start.y - event.location.y)
+        session.update(translation)
+        pager.blankAreaDrag = session
+        if event.phase == .ended {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.88)) {
+                pager.cancelBlankAreaDrag()
+                if session.mode == .paging {
+                    pager.beginPageRebound()
+                    state.currentPage = min(max(0, appManager.totalPages - 1), session.targetPage(
+                        translation: translation.width))
+                }
+            }
+            if session.isTap { handleBlankAreaTap() }
+        } else if session.mode == .paging {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                pager.isDragging = true
+                pager.dragOffset = session.offset(for: translation.width)
+            }
+        } else if session.mode == .marquee {
+            let windowHeight = dragSession.currentMetrics?.windowSize.height ?? dragSession.containerSize.height
+            let origin = dragSession.currentMetrics?.surfaceOriginInWindow ?? .zero
+            func rootPoint(_ point: CGPoint) -> CGPoint {
+                CGPoint(x: point.x - origin.x, y: windowHeight - point.y - origin.y)
+            }
+            dragSession.updateMarqueeSelection(start: rootPoint(event.start), current: rootPoint(event.location))
+        }
     }
 
     // MARK: - Blank Area Click Dismissal Handler
@@ -2542,32 +3029,12 @@ public struct LaunchpadRootView: View {
     }
 
     // MARK: - Edge-to-Edge Background Layer
-    /// Replicates `LaunchOS.BackgroundViewController` (`0x100005588`–`0x10000a500`):
-    /// - Captures live per-Space `"Wallpaper"` window via `CGWindowListCopyWindowInfo` + `CGSHWCaptureWindowList`
-    /// - Applies `CAFilter` (`gaussianBlur` with `inputHardEdges = true`, `colorSaturate = 1.4`, `colorMatrix = 0.7/0.8`)
-    /// - Cross-fades (`wallpaperFadeIn`, `0.36s`, `.easeInEaseOut`) when switching Desktops/Spaces (`NSWorkspace.activeSpaceDidChangeNotification`)
+    /// Hosts `BackgroundViewController` replicating LaunchOS 2.5.1 (`0x10002ea84`–`0x100033508`).
     @ViewBuilder
     private func backgroundLayer(size: CGSize) -> some View {
-        ZStack {
-            VisualEffectBackground(
-                material: state.glassMaterial.nsMaterial,
-                blendingMode: .behindWindow
-            )
+        BackgroundViewControllerRepresentable(controller: backgroundViewController)
             .frame(width: size.width, height: size.height)
-
-            if state.backgroundType == .wallpaper {
-                WallpaperBackdropRepresentable(
-                    blurRadius: state.wallpaperBlurRadius,
-                    backgroundType: state.backgroundType
-                )
-                .frame(width: size.width, height: size.height)
-            } else {
-                Color.black.opacity(0.22)
-                    .frame(width: size.width, height: size.height)
-            }
-        }
-        .frame(width: size.width, height: size.height)
-        .ignoresSafeArea(.all)
+            .ignoresSafeArea(.all)
     }
 
     // MARK: - Top Bar Replicating `LaunchpadContentView` (`0x1001021a8`–`0x100102348`)
@@ -2580,9 +3047,7 @@ public struct LaunchpadRootView: View {
             // Blank space in top bar dismisses LaunchOS
             Color.white.opacity(0.001)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    handleBlankAreaTap()
-                }
+                .overlay(blankPointerSurface)
 
             VStack(spacing: 0) {
                 Spacer()
@@ -2752,9 +3217,7 @@ public struct LaunchpadRootView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onTapGesture {
-            handleBlankAreaTap()
-        }
+        .overlay(blankPointerSurface)
     }
 
     // MARK: - Animated Horizontal Sliding Pager with Symmetric Fixed Matrix
@@ -2772,66 +3235,43 @@ public struct LaunchpadRootView: View {
         let cellHeight = metrics.columnSize.height
         let itemSide = metrics.itemSide
 
-        return HStack(spacing: 0) {
-            ForEach(0..<pageCount, id: \.self) { pageIndex in
-                let pageGroups = appManager.groups(forPage: pageIndex)
-                symmetricPageMatrix(
-                    pageGroups: pageGroups,
-                    cols: cols,
-                    rows: rows,
-                    cellWidth: cellWidth,
-                    cellHeight: cellHeight,
-                    itemSide: itemSide,
-                    horizontalMargin: horizontalMargin
-                )
-                .frame(width: containerWidth, height: gridHeight)
+        // Keep blank-space input outside the animated page strip. A press on a
+        // moving page/cell can lose its gesture as the spring settles underneath it.
+        return ZStack(alignment: .leading) {
+            Color.white.opacity(0.001)
+                .contentShape(Rectangle())
+                .overlay(blankPointerSurface)
+
+            HStack(spacing: 0) {
+                ForEach(0..<pageCount, id: \.self) { pageIndex in
+                    let pageGroups = appManager.groups(forPage: pageIndex)
+                    symmetricPageMatrix(
+                        pageGroups: pageGroups,
+                        cols: cols,
+                        rows: rows,
+                        cellWidth: cellWidth,
+                        cellHeight: cellHeight,
+                        itemSide: itemSide,
+                        horizontalMargin: horizontalMargin
+                    )
+                    .frame(width: containerWidth, height: gridHeight)
+                }
             }
+            .frame(width: containerWidth * CGFloat(pageCount), height: gridHeight, alignment: .leading)
+            .offset(x: -CGFloat(safePage) * containerWidth + pager.dragOffset)
+            .animation(
+                pager.isDragging
+                    ? .interactiveSpring(response: 0.15, dampingFraction: 0.95)
+                    : .spring(response: 0.38, dampingFraction: 0.86),
+                value: safePage
+            )
+            .animation(
+                pager.isDragging ? nil : .spring(response: 0.35, dampingFraction: 0.88),
+                value: pager.dragOffset
+            )
         }
-        .frame(width: containerWidth * CGFloat(pageCount), height: gridHeight, alignment: .leading)
-        .offset(x: -CGFloat(safePage) * containerWidth + pager.dragOffset)
-        .animation(
-            pager.isDragging
-                ? .interactiveSpring(response: 0.15, dampingFraction: 0.95)
-                : .spring(response: 0.38, dampingFraction: 0.86),
-            value: safePage
-        )
-        .animation(
-            .interactiveSpring(response: 0.15, dampingFraction: 0.95),
-            value: pager.dragOffset
-        )
         .frame(width: containerWidth, height: gridHeight, alignment: .leading)
         .clipped()
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 10)
-                .onChanged { value in
-                    guard !dragSession.isDragging,
-                          dragSession.pressedItemID == nil,
-                          !dragSession.isMarqueeSelecting else {
-                        return
-                    }
-                    pager.isDragging = true
-                    let atFirst = safePage <= 0 && value.translation.width > 0
-                    let atLast = safePage >= pageCount - 1 && value.translation.width < 0
-                    pager.dragOffset = value.translation.width * ((atFirst || atLast) ? 0.25 : 1.0)
-                }
-                .onEnded { value in
-                    guard pager.isDragging else { return }
-                    pager.isDragging = false
-                    let threshold: CGFloat = max(45.0, containerWidth * 0.05)
-                    var nextPage = safePage
-                    let predicted = value.predictedEndTranslation.width
-                    let translation = value.translation.width
-                    if (predicted < -threshold || translation < -threshold) && safePage < pageCount - 1 {
-                        nextPage = safePage + 1
-                    } else if (predicted > threshold || translation > threshold) && safePage > 0 {
-                        nextPage = safePage - 1
-                    }
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.88)) {
-                        pager.dragOffset = 0
-                        state.currentPage = nextPage
-                    }
-                }
-        )
     }
 
     /// Renders an exact `rows × cols` matrix where every slot has identical `(cellWidth, cellHeight)`.
@@ -2852,52 +3292,27 @@ public struct LaunchpadRootView: View {
         let gridHeight = cellHeight * CGFloat(rows)
         let visibleGroups = Array(pageGroups.prefix(rows * cols))
 
-        ZStack {
-            // Blank space in horizontal margins & between cells dismisses LaunchOS or starts marquee selection
-            Color.white.opacity(0.001)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    handleBlankAreaTap()
-                }
-                .gesture(
-                    DragGesture(minimumDistance: 6, coordinateSpace: .named("LaunchpadRootSpace"))
-                        .onChanged { value in
-                            dragSession.updateMarqueeSelection(start: value.startLocation, current: value.location)
-                        }
-                        .onEnded { _ in
-                            dragSession.endMarqueeSelection()
-                        }
+        // Only icons participate in hit testing here; blank space falls through
+        // to the stationary pager background, including cell labels and margins.
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(visibleGroups.enumerated()), id: \.element.id) { idx, group in
+                let r = idx / cols
+                let c = idx % cols
+                let centerX = (CGFloat(c) + 0.5) * cellWidth
+                let centerY = (CGFloat(r) + 0.5) * cellHeight
+
+                gridCell(
+                    for: group,
+                    itemSide: itemSide,
+                    cellSize: CGSize(width: cellWidth, height: cellHeight)
                 )
-
-            ZStack(alignment: .topLeading) {
-                ForEach(Array(visibleGroups.enumerated()), id: \.element.id) { idx, group in
-                    let r = idx / cols
-                    let c = idx % cols
-                    let centerX = (CGFloat(c) + 0.5) * cellWidth
-                    let centerY = (CGFloat(r) + 0.5) * cellHeight
-
-                    ZStack(alignment: .center) {
-                        Color.white.opacity(0.001)
-                            .frame(width: cellWidth, height: cellHeight)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                handleBlankAreaTap()
-                            }
-
-                        gridCell(
-                            for: group,
-                            itemSide: itemSide,
-                            cellSize: CGSize(width: cellWidth, height: cellHeight)
-                        )
-                    }
-                    .frame(width: cellWidth, height: cellHeight)
-                    .position(x: centerX, y: centerY)
-                    .animation(.easeInOut(duration: 0.36), value: idx)
-                }
+                .frame(width: cellWidth, height: cellHeight)
+                .position(x: centerX, y: centerY)
+                .animation(.easeInOut(duration: 0.36), value: idx)
             }
-            .frame(width: gridWidth, height: gridHeight)
-            .padding(.horizontal, horizontalMargin)
         }
+        .frame(width: gridWidth, height: gridHeight)
+        .padding(.horizontal, horizontalMargin)
     }
 
     // MARK: - Search Results Dedicated Grid View (Native LaunchOS Symmetrical Layout)
@@ -3042,6 +3457,11 @@ public struct LaunchpadRootView: View {
             }
         }
         .opacity(dragSession.isGroupHiddenAsPlaceholder(group.id) ? 0.0 : 1.0)
+        .contentShape(.interaction, LaunchpadIconHitShape(
+            iconDimension: itemSide,
+            includesDeleteButton: appManager.isUninstallJiggleMode && !group.isFolder,
+            isRenaming: appManager.inlineRenamingGroupID == group.id
+        ))
         .background(
             GeometryReader { cellGeo in
                 Color.clear
@@ -3060,7 +3480,7 @@ public struct LaunchpadRootView: View {
                     }
             }
         )
-        .highPriorityGesture(
+        .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("LaunchpadRootSpace"))
                 .onChanged { value in
                     let dist = hypot(value.location.x - value.startLocation.x, value.location.y - value.startLocation.y)
@@ -3080,7 +3500,7 @@ public struct LaunchpadRootView: View {
                         dragSession.endMainGridDrag()
                     } else {
                         dragSession.cancelPress()
-                        if dist <= 4.0 {
+                        if dist <= 4.0 && dragSession.consumePressClick() {
                             handleCellClick(group: group)
                         }
                     }
@@ -3106,9 +3526,7 @@ public struct LaunchpadRootView: View {
                 appManager.openedFolderID = group.id
             }
         } else if let app = group.primaryApp {
-            if appManager.isUninstallJiggleMode {
-                UninstallWindowController.shared.present(for: app)
-            } else {
+            if !appManager.isUninstallJiggleMode {
                 LaunchpadWindowController.shared.hide()
                 appManager.launchApp(app)
             }
@@ -3122,9 +3540,7 @@ public struct LaunchpadRootView: View {
             // Blank space in bottom bar dismisses LaunchOS
             Color.white.opacity(0.001)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    handleBlankAreaTap()
-                }
+                .overlay(blankPointerSurface)
 
             if state.browsingStyle == .paged && appManager.currentSearchQuery.isEmpty && pageCount > 1 {
                 HStack(spacing: 10) {
@@ -3275,14 +3691,7 @@ public struct LaunchpadAppCellView: View {
                 }
             }
             // Observed at `0x10015bbc8`: `launchos.uninstall.jiggle.rotation` (`±0.03 rad` = `±1.72°`) + `launchos.uninstall.jiggle.bounce` (`±1.1px`)
-            .rotationEffect(.degrees(appManager.isUninstallJiggleMode ? -1.72 : 0))
-            .offset(y: appManager.isUninstallJiggleMode ? -1.1 : 0)
-            .animation(
-                appManager.isUninstallJiggleMode
-                    ? .easeInOut(duration: 0.115).repeatForever(autoreverses: true)
-                    : .spring(response: 0.22, dampingFraction: 0.8),
-                value: appManager.isUninstallJiggleMode
-            )
+            .modifier(UninstallJiggleModifier(isEnabled: appManager.isUninstallJiggleMode && !dragSession.isDragging, identity: group.id))
 
             if !state.hideNames || isRenamingInline {
                 if isRenamingInline {
@@ -3338,8 +3747,21 @@ public struct LaunchpadAppCellView: View {
             }
         }
         .frame(width: titleLabelWidth)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onHover { hovering in
+        .contentShape(.interaction, LaunchpadIconHitShape(
+            iconDimension: iconDimension,
+            includesDeleteButton: appManager.isUninstallJiggleMode,
+            isRenaming: isRenamingInline
+        ))
+        .onContinuousHover { phase in
+            let hovering: Bool
+            switch phase {
+            case .active(let location):
+                hovering = LaunchpadIconHitShape(iconDimension: iconDimension)
+                    .path(in: CGRect(x: 0, y: 0, width: titleLabelWidth, height: iconDimension))
+                    .contains(location)
+            case .ended:
+                hovering = false
+            }
             withAnimation(.easeOut(duration: 0.15)) {
                 isHovered = hovering
                 if hovering && !appManager.currentSearchQuery.isEmpty {
@@ -3613,14 +4035,7 @@ public struct LaunchpadFolderCellView: View {
             .frame(width: iconDimension, height: iconDimension)
             .opacity(isPressed ? 0.80 : 1.0)
             .scaleEffect(isHovered && !dragSession.isDragging && !isMergeTarget ? 1.05 : 1.0)
-            .rotationEffect(.degrees(appManager.isUninstallJiggleMode ? -1.72 : 0))
-            .offset(y: appManager.isUninstallJiggleMode ? -1.1 : 0)
-            .animation(
-                appManager.isUninstallJiggleMode
-                    ? .easeInOut(duration: 0.115).repeatForever(autoreverses: true)
-                    : .spring(response: 0.22, dampingFraction: 0.8),
-                value: appManager.isUninstallJiggleMode
-            )
+            .modifier(UninstallJiggleModifier(isEnabled: appManager.isUninstallJiggleMode && !dragSession.isDragging, identity: group.id))
 
             if !state.hideNames {
                 if isRenamingInline {
@@ -3661,8 +4076,21 @@ public struct LaunchpadFolderCellView: View {
             }
         }
         .frame(width: titleLabelWidth)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onHover { hovering in
+        .contentShape(.interaction, LaunchpadIconHitShape(
+            iconDimension: iconDimension,
+            includesDeleteButton: false,
+            isRenaming: isRenamingInline
+        ))
+        .onContinuousHover { phase in
+            let hovering: Bool
+            switch phase {
+            case .active(let location):
+                hovering = LaunchpadIconHitShape(iconDimension: iconDimension)
+                    .path(in: CGRect(x: 0, y: 0, width: titleLabelWidth, height: iconDimension))
+                    .contains(location)
+            case .ended:
+                hovering = false
+            }
             withAnimation(.easeOut(duration: 0.15)) {
                 isHovered = hovering
             }
@@ -3798,9 +4226,11 @@ public struct OpenedFolderOverlayView: View {
     @ObservedObject var state = AppState.shared
     @ObservedObject var appManager = ApplicationManager.shared
     @ObservedObject var dragSession = LaunchpadDragSession.shared
-    @LocalState private var folderName: String = ""
-    @LocalState private var isEditingTitle: Bool = false
-    @LocalState private var morphProgress: CGFloat = 0.0
+    // Keep local values across parent redraws (including window show/hide).
+    // LocalState owns an ObservedObject and recreates it on every view init.
+    @InteractionState private var folderName: String = ""
+    @InteractionState private var isEditingTitle: Bool = false
+    @InteractionState private var morphProgress: CGFloat = 0.0
     @FocusState private var isTitleFieldFocused: Bool
 
     public var body: some View {
@@ -4064,6 +4494,27 @@ public struct OpenedFolderOverlayView: View {
 /// App cell inside an opened folder (`openedFolderAppViews`, `0x100121cb8`–`0x100121d54`),
 /// supporting live drag-reordering inside the folder (`0.36s`), dragging outside the folder card to detach onto the main grid (`0x10011abdc`),
 /// `0.55s` long-press uninstall jiggle mode (`±1.72°` rotation + `±1.1px` bounce), in-place renaming, and full context menu.
+private struct FolderCellImage: View {
+    let app: LaunchpadApp
+    @InteractionState private var loaded: NSImage?
+
+    var body: some View {
+        let repository = AppIconRepository.shared
+        Group {
+            if let image = loaded ?? repository.cachedIcon(for: app, pointSize: 128)
+                ?? repository.cachedIcon(for: app, pointSize: 48) {
+                Image(nsImage: image).resizable().interpolation(.high)
+            } else {
+                Color.clear
+            }
+        }
+        .task {
+            let image = await repository.folderIcon(for: app)
+            if !Task.isCancelled { loaded = image }
+        }
+    }
+}
+
 public struct LaunchpadFolderInnerAppCellView: View {
     public let folderGroup: LaunchpadGroup
     public let app: LaunchpadApp
@@ -4098,9 +4549,8 @@ public struct LaunchpadFolderInnerAppCellView: View {
     public var body: some View {
         VStack(spacing: 4) {
             ZStack(alignment: .topLeading) {
-                Image(nsImage: AppIconRepository.shared.icon(for: app))
-                    .resizable()
-                    .interpolation(.high)
+                FolderCellImage(app: app)
+                    .id(app.url)
                     .frame(width: iconDimension, height: iconDimension)
                     .opacity(isPressed ? 0.80 : 1.0)
                     .scaleEffect(isHovered && !dragSession.isDragging ? 1.05 : 1.0)
@@ -4126,14 +4576,7 @@ public struct LaunchpadFolderInnerAppCellView: View {
                     .transition(.scale(scale: 0.72).combined(with: .opacity))
                 }
             }
-            .rotationEffect(.degrees(appManager.isUninstallJiggleMode ? -1.72 : 0))
-            .offset(y: appManager.isUninstallJiggleMode ? -1.1 : 0)
-            .animation(
-                appManager.isUninstallJiggleMode
-                    ? .easeInOut(duration: 0.115).repeatForever(autoreverses: true)
-                    : .spring(response: 0.22, dampingFraction: 0.8),
-                value: appManager.isUninstallJiggleMode
-            )
+            .modifier(UninstallJiggleModifier(isEnabled: appManager.isUninstallJiggleMode && !dragSession.isDragging, identity: app.id))
 
             if !state.hideNames {
                 if isRenamingInline {
@@ -4176,7 +4619,11 @@ public struct LaunchpadFolderInnerAppCellView: View {
         }
         .frame(width: titleLabelWidth)
         .opacity(dragSession.isFolderAppHiddenAsPlaceholder(app.id) ? 0.0 : 1.0)
-        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(.interaction, LaunchpadIconHitShape(
+            iconDimension: iconDimension,
+            includesDeleteButton: appManager.isUninstallJiggleMode,
+            isRenaming: isRenamingInline
+        ))
         .background(
             GeometryReader { cellGeo in
                 Color.clear
@@ -4188,12 +4635,21 @@ public struct LaunchpadFolderInnerAppCellView: View {
                     }
             }
         )
-        .onHover { hovering in
+        .onContinuousHover { phase in
+            let hovering: Bool
+            switch phase {
+            case .active(let location):
+                hovering = LaunchpadIconHitShape(iconDimension: iconDimension)
+                    .path(in: CGRect(x: 0, y: 0, width: titleLabelWidth, height: iconDimension))
+                    .contains(location)
+            case .ended:
+                hovering = false
+            }
             withAnimation(.easeOut(duration: 0.15)) {
                 isHovered = hovering
             }
         }
-        .highPriorityGesture(
+        .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("LaunchpadRootSpace"))
                 .onChanged { value in
                     let dist = hypot(value.location.x - value.startLocation.x, value.location.y - value.startLocation.y)
@@ -4214,13 +4670,11 @@ public struct LaunchpadFolderInnerAppCellView: View {
                         dragSession.endFolderAppDrag()
                     } else {
                         dragSession.cancelPress()
-                        if dist <= 4.0 {
+                        if dist <= 4.0 && dragSession.consumePressClick() {
                             if appManager.inlineRenamingFolderAppID != nil && appManager.inlineRenamingFolderAppID != app.id {
                                 appManager.inlineRenamingFolderAppID = nil
                             }
-                            if appManager.isUninstallJiggleMode {
-                                UninstallWindowController.shared.present(for: app)
-                            } else {
+                            if !appManager.isUninstallJiggleMode {
                                 LaunchpadWindowController.shared.hide()
                                 appManager.launchApp(app)
                             }

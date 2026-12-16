@@ -2,6 +2,9 @@ import Foundation
 import AppKit
 import SwiftUI
 import Carbon
+import os.log
+
+private let inputLogger = Logger(subsystem: "app.remixdesign.LaunchOS", category: "Input")
 
 /// Replicates `HotCornersMonitor` from LaunchOS binary (`HotCornersMonitor.swift`)
 public final class HotCornersMonitor {
@@ -12,8 +15,42 @@ public final class HotCornersMonitor {
     private var lastTriggerTime: Date = .distantPast
     private let cornerThreshold: CGFloat = 6.0
     private let cooldownInterval: TimeInterval = 0.75
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var wakeWorkItem: DispatchWorkItem?
 
-    private init() {}
+    private init() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ] {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleWakeRefresh()
+            }
+            workspaceObservers.append(obs)
+        }
+    }
+
+    deinit {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        wakeWorkItem?.cancel()
+        stop()
+    }
+
+    private func scheduleWakeRefresh() {
+        wakeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.wakeWorkItem = nil
+            self?.start()
+        }
+        wakeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+    }
 
     public func start() {
         stop()
@@ -79,46 +116,101 @@ public final class HotCornersMonitor {
 public final class InputEventMonitor {
     public static let shared = InputEventMonitor()
 
-    private var hotKeyRef: EventHotKeyRef?
+    private var optionSpaceHotKeyRef: EventHotKeyRef?
+    private var f4HotKeyRef: EventHotKeyRef?
+    private var launchpadKeyHotKeyRef: EventHotKeyRef?
+    private var f4CarbonRegistered: Bool = false
+    private var launchpadKeyCarbonRegistered: Bool = false
+    private var lastShortcutToggleUptime: TimeInterval = -.infinity
     private var eventHandlerRef: EventHandlerRef?
     private var globalGestureMonitor: Any?
     private var localKeyMonitor: Any?
     private var accumulatedMagnification: CGFloat = 0
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var wakeWorkItem: DispatchWorkItem?
 
-    private init() {}
+    private init() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ] {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleWakeRefresh()
+            }
+            workspaceObservers.append(obs)
+        }
+    }
+
+    deinit {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        wakeWorkItem?.cancel()
+        stop()
+    }
+
+    private func scheduleWakeRefresh() {
+        wakeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.wakeWorkItem = nil
+            self.reregisterHotKey()
+            self.registerGestureMonitors()
+            inputLogger.info("InputEventMonitor refreshed hotkeys and monitors after wake/session active.")
+        }
+        wakeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+    }
 
     public func start() {
-        registerCarbonHotKey()
+        reregisterHotKey()
         registerGestureMonitors()
         TrackpadGestureMonitor.shared.start()
     }
 
     public func stop() {
+        wakeWorkItem?.cancel()
+        wakeWorkItem = nil
         TrackpadGestureMonitor.shared.stop()
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
-        }
+        unregisterCarbonHotKeys()
         if let eventHandlerRef {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
         }
-        if let globalGestureMonitor {
-            NSEvent.removeMonitor(globalGestureMonitor)
-            self.globalGestureMonitor = nil
-        }
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-            self.localKeyMonitor = nil
-        }
+        removeGestureMonitors()
     }
 
     public func reregisterHotKey() {
-        if let hotKeyRef {
-            UnregisterEventHotKey(hotKeyRef)
-            self.hotKeyRef = nil
-        }
+        unregisterCarbonHotKeys()
         registerCarbonHotKey()
+    }
+
+    private func unregisterCarbonHotKeys() {
+        if let ref = optionSpaceHotKeyRef {
+            UnregisterEventHotKey(ref)
+            optionSpaceHotKeyRef = nil
+        }
+        if let ref = f4HotKeyRef {
+            UnregisterEventHotKey(ref)
+            f4HotKeyRef = nil
+        }
+        if let ref = launchpadKeyHotKeyRef {
+            UnregisterEventHotKey(ref)
+            launchpadKeyHotKeyRef = nil
+        }
+        f4CarbonRegistered = false
+        launchpadKeyCarbonRegistered = false
+    }
+
+    private func triggerShortcutToggle() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastShortcutToggleUptime > 0.18 else { return }
+        lastShortcutToggleUptime = now
+        LaunchpadWindowController.shared.toggle()
     }
 
     private func registerCarbonHotKey() {
@@ -132,11 +224,11 @@ public final class InputEventMonitor {
         if eventHandlerRef == nil {
             let callback: EventHandlerUPP = { _, _, _ -> OSStatus in
                 DispatchQueue.main.async {
-                    LaunchpadWindowController.shared.toggle()
+                    InputEventMonitor.shared.triggerShortcutToggle()
                 }
                 return noErr
             }
-            InstallEventHandler(
+            let handlerStatus = InstallEventHandler(
                 GetApplicationEventTarget(),
                 callback,
                 1,
@@ -144,23 +236,69 @@ public final class InputEventMonitor {
                 nil,
                 &eventHandlerRef
             )
+            if handlerStatus != noErr {
+                inputLogger.error("InstallEventHandler failed with OSStatus \(handlerStatus).")
+            }
         }
 
         // Default shortcut: Option + Space (keyCode 49, optionKey)
-        let keyCode = UInt32(kVK_Space)
-        let modifiers = UInt32(optionKey)
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4C4F5331), id: 1) // 'LOS1'
-        RegisterEventHotKey(
-            keyCode,
-            modifiers,
-            hotKeyID,
+        let optionSpaceID = EventHotKeyID(signature: OSType(0x4C4F5331), id: 1) // 'LOS1'
+        let optionSpaceStatus = RegisterEventHotKey(
+            UInt32(kVK_Space),
+            UInt32(optionKey),
+            optionSpaceID,
             GetApplicationEventTarget(),
             0,
-            &hotKeyRef
+            &optionSpaceHotKeyRef
         )
+        if optionSpaceStatus != noErr {
+            inputLogger.warning("RegisterEventHotKey(Option+Space) failed with OSStatus \(optionSpaceStatus).")
+        }
+
+        // F4 function key (keyCode 118, no modifiers)
+        let f4ID = EventHotKeyID(signature: OSType(0x4C4F5331), id: 2)
+        let f4Status = RegisterEventHotKey(
+            UInt32(kVK_F4),
+            0,
+            f4ID,
+            GetApplicationEventTarget(),
+            0,
+            &f4HotKeyRef
+        )
+        f4CarbonRegistered = (f4Status == noErr)
+        if !f4CarbonRegistered {
+            inputLogger.warning("RegisterEventHotKey(F4) failed with OSStatus \(f4Status).")
+        }
+
+        // Apple Launchpad hardware key (keyCode 131, no modifiers)
+        let launchpadID = EventHotKeyID(signature: OSType(0x4C4F5331), id: 3)
+        let launchpadStatus = RegisterEventHotKey(
+            UInt32(131),
+            0,
+            launchpadID,
+            GetApplicationEventTarget(),
+            0,
+            &launchpadKeyHotKeyRef
+        )
+        launchpadKeyCarbonRegistered = (launchpadStatus == noErr)
+        if !launchpadKeyCarbonRegistered {
+            inputLogger.info("RegisterEventHotKey(keyCode 131) unavailable (OSStatus \(launchpadStatus)); NSEvent fallback active.")
+        }
+    }
+
+    private func removeGestureMonitors() {
+        if let globalGestureMonitor {
+            NSEvent.removeMonitor(globalGestureMonitor)
+            self.globalGestureMonitor = nil
+        }
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
     }
 
     private func registerGestureMonitors() {
+        removeGestureMonitors()
         globalGestureMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.magnify, .keyDown]) { [weak self] event in
             self?.handleGlobalEvent(event)
         }
@@ -188,10 +326,11 @@ public final class InputEventMonitor {
                 }
             }
         } else if event.type == .keyDown {
-            // F4 Launchpad hardware key (keyCode 131 or 118)
-            if AppState.shared.enableF4Shortcut && (event.keyCode == 131 || event.keyCode == 118) {
+            // F4 Launchpad hardware key (keyCode 131 or 118) fallback when Carbon registration is unavailable
+            guard AppState.shared.enableF4Shortcut else { return }
+            if (event.keyCode == 118 && !f4CarbonRegistered) || (event.keyCode == 131 && !launchpadKeyCarbonRegistered) {
                 DispatchQueue.main.async {
-                    LaunchpadWindowController.shared.toggle()
+                    self.triggerShortcutToggle()
                 }
             }
         }
@@ -214,6 +353,16 @@ public final class InputEventMonitor {
 
             switch event.keyCode {
             case 53: // Escape
+                if PagerInteractionState.shared.blankAreaDrag != nil {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.88)) {
+                        PagerInteractionState.shared.cancelBlankAreaDrag()
+                    }
+                    return true
+                }
+                if LaunchpadDragSession.shared.isDragging || LaunchpadDragSession.shared.pressedItemID != nil {
+                    LaunchpadDragSession.shared.cancelDrag()
+                    return true
+                }
                 DispatchQueue.main.async {
                     if appMgr.openedFolderID != nil {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -300,49 +449,6 @@ public final class InputEventMonitor {
             }
         }
         return false
-    }
-}
-
-/// Replicates `FinderMonitor` to watch `/Applications` directory changes automatically
-public final class FinderMonitor {
-    public static let shared = FinderMonitor()
-
-    private var fileDescriptors: [CInt] = []
-    private var dispatchSources: [DispatchSourceFileSystemObject] = []
-
-    private init() {}
-
-    public func startWatching(paths: [String]) {
-        stopWatching()
-        for path in paths {
-            let fd = open(path, O_EVTONLY)
-            guard fd >= 0 else { continue }
-            fileDescriptors.append(fd)
-
-            let source = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: fd,
-                eventMask: [.write, .rename, .delete],
-                queue: DispatchQueue.global(qos: .utility)
-            )
-            source.setEventHandler {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    ApplicationManager.shared.scanApplications()
-                }
-            }
-            source.setCancelHandler {
-                close(fd)
-            }
-            source.resume()
-            dispatchSources.append(source)
-        }
-    }
-
-    public func stopWatching() {
-        for source in dispatchSources {
-            source.cancel()
-        }
-        dispatchSources.removeAll()
-        fileDescriptors.removeAll()
     }
 }
 

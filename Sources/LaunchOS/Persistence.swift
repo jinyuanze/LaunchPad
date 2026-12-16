@@ -197,45 +197,7 @@ public struct LaunchpadApp: Identifiable, Hashable, Codable {
     }
 
     public func searchScore(for query: String) -> Int {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return 0 }
-        let nameLower = displayName.lowercased()
-        let defLower = defaultName.lowercased()
-
-        if nameLower == q || defLower == q { return 1000 }
-        if nameLower.hasPrefix(q) || defLower.hasPrefix(q) { return 800 }
-
-        let words = nameLower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-        if words.contains(where: { $0.hasPrefix(q) }) { return 700 }
-
-        let initials = words.compactMap { $0.first.map(String.init) }.joined()
-        if initials == q { return 650 }
-        if initials.hasPrefix(q) { return 600 }
-
-        let camelInitials = displayName.filter { $0.isUppercase }.lowercased()
-        if camelInitials == q { return 550 }
-        if camelInitials.hasPrefix(q) { return 500 }
-
-        let mutable = NSMutableString(string: displayName) as CFMutableString
-        if CFStringTransform(mutable, nil, kCFStringTransformToLatin, false),
-           CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false) {
-            let latin = (mutable as String).lowercased()
-            let compactLatin = latin.replacingOccurrences(of: " ", with: "")
-            if compactLatin == q { return 450 }
-            if compactLatin.hasPrefix(q) { return 400 }
-
-            let pinyinInitials = latin.split(separator: " ").compactMap { $0.first.map(String.init) }.joined()
-            if pinyinInitials == q { return 350 }
-            if pinyinInitials.hasPrefix(q) { return 300 }
-            if compactLatin.contains(q) { return 250 }
-            if pinyinInitials.contains(q) { return 200 }
-        }
-
-        if nameLower.contains(q) || defLower.contains(q) { return 150 }
-        if bundleName.lowercased().contains(q) { return 100 }
-        if bundleId.lowercased().contains(q) { return 50 }
-
-        return 0
+        AppSearchIndex.score(self, query: query)
     }
 
     public func matchesSearch(_ query: String) -> Bool {
@@ -278,9 +240,11 @@ public struct AppSourceItem: Identifiable, Hashable, Codable {
     public var isCustom: Bool { type == .external }
 }
 
-// MARK: - .launchos Backup Format (Matching refl[230..270] in BackupManager.swift)
+// MARK: - Replica JSON backup (not the original encrypted .launchos container)
 
 public struct LaunchOSBackupDocument: Codable {
+    public var format: String? = nil
+    public var schemaVersion: Int? = nil
     public struct Metadata: Codable {
         public var version: String
         public var buildVersion: String

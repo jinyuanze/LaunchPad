@@ -12,9 +12,6 @@ public enum TrackpadGestureState: Int {
     case cancelled = 4
 }
 
-@_silgen_name("CoreDockSendNotification")
-private func CoreDockSendNotification(_ notification: CFString, _ userInfo: UnsafeMutableRawPointer?)
-
 /// Replicates trackpad multi-touch gesture monitor (`TrackpadGesture`, `GestureConfig`, `TouchSnapshot`)
 /// Uses private MultitouchSupport framework direct hardware hooks + CGEventTap session listener (mask 1 << 29).
 public final class TrackpadGestureMonitor {
@@ -27,23 +24,35 @@ public final class TrackpadGestureMonitor {
         } else {
             notificationName = "com.apple.showdesktop.awake" as CFString
         }
-        CoreDockSendNotification(notificationName, nil)
+        NativeOptionalSymbols.dockNotification?(notificationName, nil)
     }
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var mtDevice: UnsafeMutableRawPointer?
+    private var mtCallback: MTContactCallback?
+    private var mtCreateDefaultFunc: (@convention(c) () -> UnsafeMutableRawPointer?)?
+    private var mtRegisterFunc: (@convention(c) (UnsafeMutableRawPointer, MTContactCallback) -> Void)?
+    private var mtUnregisterFunc: (@convention(c) (UnsafeMutableRawPointer, MTContactCallback) -> Void)?
     private var mtStopFunc: (@convention(c) (UnsafeMutableRawPointer) -> Void)?
+    private var mtReleaseFunc: (@convention(c) (UnsafeMutableRawPointer) -> Void)?
 
-    private var state: TrackpadGestureState = .idle
-    private var initialDistance: CGFloat = 0
-    private var lastDistance: CGFloat = 0
-    private var lastTriggerTime: Date = .distantPast
-    private let cooldown: TimeInterval = 0.45
-    private let pinchThreshold: CGFloat = 0.016
-    private let maxPinchDistance: CGFloat = 0.18
-
-    private var prefObserver: Any?
+    private var recognizer = GestureMotionRecognizer()
+    private var activePreference: TrackpadGestureType?
+    private var isRunning = false
+    private var isSuspendedForSystem = false
+    private var wakeWorkItem: DispatchWorkItem?
+    private static let hardwareFrames = GestureFrameSession()
+    private static let hardwareClockLock = NSLock()
+    private static var lastHardwareFrameUptime: TimeInterval = 0
+    private static var hardwareStartedUptime: TimeInterval = 0
+    private var multitouchHandle: UnsafeMutableRawPointer?
+    private var mtStartFunc: (@convention(c) (UnsafeMutableRawPointer, Int32) -> Void)?
+    // One framework handle is reused across preference changes.
+    // Keeping the private framework loaded avoids invalidating function pointers.
+    private var prefObserver: NSObjectProtocol?
+    private var activationObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private init() {
         prefObserver = NotificationCenter.default.addObserver(
@@ -54,14 +63,35 @@ public final class TrackpadGestureMonitor {
             self?.start()
         }
 
-        NotificationCenter.default.addObserver(
+        activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            if self?.eventTap == nil && AXIsProcessTrusted() {
-                self?.startEventTap()
+            self?.ensureEventTapHealthy()
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ] {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.suspendForSystemSleep()
             }
+            workspaceObservers.append(obs)
+        }
+
+        for name in [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ] {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleWakeRecovery()
+            }
+            workspaceObservers.append(obs)
         }
     }
 
@@ -69,32 +99,133 @@ public final class TrackpadGestureMonitor {
         if let observer = prefObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+        wakeWorkItem?.cancel()
         stop()
     }
 
     public func start() {
-        stop()
-        let pref = AppState.shared.trackpadGesture
-        guard pref != .off else {
-            gestureLogger.info("Trackpad listeners stopped (gesture disabled in settings).")
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.start() }
             return
         }
-
+        let pref = AppState.shared.trackpadGesture
+        // Unrelated preference notifications must not tear down the hardware listener.
+        guard activePreference != pref || (pref != .off && !isRunning) else { return }
+        stop()
+        activePreference = pref
+        guard pref != .off else { return }
+        isSuspendedForSystem = false
+        isRunning = true
         gestureLogger.info("Trackpad listeners starting. mode: \(pref.rawValue, privacy: .public)")
         startMultitouchSupport()
         startEventTap()
     }
 
     public func stop() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.stop() }
+            return
+        }
+        wakeWorkItem?.cancel()
+        wakeWorkItem = nil
+        isSuspendedForSystem = false
+        isRunning = false
+        Self.hardwareFrames.end()
         stopEventTap()
         stopMultitouchSupport()
         resetTouchState()
-        gestureLogger.info("Trackpad listeners stopped.")
+    }
+
+    private func suspendForSystemSleep() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.suspendForSystemSleep() }
+            return
+        }
+        wakeWorkItem?.cancel()
+        wakeWorkItem = nil
+        guard isRunning || isSuspendedForSystem else { return }
+        isSuspendedForSystem = true
+        isRunning = false
+        Self.hardwareFrames.end()
+        stopEventTap()
+        stopMultitouchSupport()
+        resetTouchState()
+        gestureLogger.info("Trackpad listeners suspended for system sleep/session resign.")
+    }
+
+    private func scheduleWakeRecovery() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.scheduleWakeRecovery() }
+            return
+        }
+        wakeWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.resumeAfterSystemWake()
+        }
+        wakeWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+    }
+
+    private func resumeAfterSystemWake() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        wakeWorkItem = nil
+        let pref = AppState.shared.trackpadGesture
+        guard pref != .off, (isRunning || isSuspendedForSystem) else { return }
+        activePreference = pref
+        isSuspendedForSystem = false
+        isRunning = true
+        gestureLogger.info("Trackpad listeners recovering after wake/session active.")
+        rebuildMultitouchSupport()
+        ensureEventTapHealthy()
+    }
+
+    private func ensureEventTapHealthy() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isRunning, activePreference != .off, AXIsProcessTrusted() else { return }
+        if let tap = eventTap {
+            if !CFMachPortIsValid(tap) || !CGEvent.tapIsEnabled(tap: tap) {
+                gestureLogger.warning("Gesture CGEventTap invalid or disabled; recreating.")
+                stopEventTap()
+                startEventTap()
+            }
+        } else {
+            startEventTap()
+        }
+    }
+
+    private static func recordHardwareStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        hardwareClockLock.lock()
+        hardwareStartedUptime = now
+        hardwareClockLock.unlock()
+    }
+
+    private static func recordHardwareFrame(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        hardwareClockLock.lock()
+        lastHardwareFrameUptime = now
+        hardwareClockLock.unlock()
+    }
+
+    private func shouldPreferHardwareStream(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard mtDevice != nil else { return false }
+        Self.hardwareClockLock.lock()
+        let lastFrame = Self.lastHardwareFrameUptime
+        let started = Self.hardwareStartedUptime
+        Self.hardwareClockLock.unlock()
+        return (now - lastFrame) < 1.0 || (now - started) < 5.0
     }
 
     // MARK: - Event Tap (CGEventType.gesture / 1 << 29)
 
     private func startEventTap() {
+        guard isRunning, activePreference != .off, eventTap == nil else { return }
         // Silently check if process is trusted; never pop up intrusive system prompts on launch.
         guard AXIsProcessTrusted() else {
             gestureLogger.info("Accessibility permission not enabled; CGEventTap skipped. MultitouchSupport will handle gestures without prompts.")
@@ -111,12 +242,17 @@ public final class TrackpadGestureMonitor {
             callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
                 if type.rawValue == 0xFFFFFFFE || type.rawValue == 0xFFFFFFFF {
                     // Tap disabled by timeout / user input: re-enable
-                    if let tapPort = TrackpadGestureMonitor.shared.eventTap {
+                    if TrackpadGestureMonitor.shared.isRunning, let tapPort = TrackpadGestureMonitor.shared.eventTap {
                         CGEvent.tapEnable(tap: tapPort, enable: true)
                     }
                     return Unmanaged.passUnretained(event)
                 }
 
+                // Prefer hardware snapshots when the hardware stream is active or freshly started;
+                // if mtDevice stalls after sleep/wake, allow CGEventTap fallback to handle gestures.
+                guard !TrackpadGestureMonitor.shared.shouldPreferHardwareStream() else {
+                    return Unmanaged.passUnretained(event)
+                }
                 if type.rawValue == 29 || type.rawValue == 30 {
                     if let nsEvent = NSEvent(cgEvent: event) {
                         let touches = nsEvent.touches(matching: [.began, .moved, .stationary], in: nil)
@@ -181,15 +317,24 @@ public final class TrackpadGestureMonitor {
     private typealias MTContactCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, Int32, Double, Int32) -> Int32
 
     private func startMultitouchSupport() {
-        guard let handle = dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW) else {
+        if let device = mtDevice, let start = mtStartFunc {
+            Self.recordHardwareStart()
+            Self.hardwareFrames.begin()
+            start(device, 0)
+            return
+        }
+        guard let handle = multitouchHandle ?? dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport", RTLD_NOW) else {
             gestureLogger.warning("MultitouchSupport.framework could not be opened.")
             return
         }
+        multitouchHandle = handle
 
         typealias MTDeviceCreateDefaultFunc = @convention(c) () -> UnsafeMutableRawPointer?
         typealias MTRegisterCallbackFunc = @convention(c) (UnsafeMutableRawPointer, MTContactCallback) -> Void
+        typealias MTUnregisterCallbackFunc = @convention(c) (UnsafeMutableRawPointer, MTContactCallback) -> Void
         typealias MTDeviceStartFunc = @convention(c) (UnsafeMutableRawPointer, Int32) -> Void
         typealias MTDeviceStopFunc = @convention(c) (UnsafeMutableRawPointer) -> Void
+        typealias MTDeviceReleaseFunc = @convention(c) (UnsafeMutableRawPointer) -> Void
 
         guard let createSym = dlsym(handle, "MTDeviceCreateDefault"),
               let regSym = dlsym(handle, "MTRegisterContactFrameCallback"),
@@ -202,7 +347,16 @@ public final class TrackpadGestureMonitor {
         let createDefault = unsafeBitCast(createSym, to: MTDeviceCreateDefaultFunc.self)
         let registerCallback = unsafeBitCast(regSym, to: MTRegisterCallbackFunc.self)
         let deviceStart = unsafeBitCast(startSym, to: MTDeviceStartFunc.self)
+        self.mtCreateDefaultFunc = createDefault
+        self.mtRegisterFunc = registerCallback
+        if let unregSym = dlsym(handle, "MTUnregisterContactFrameCallback") {
+            self.mtUnregisterFunc = unsafeBitCast(unregSym, to: MTUnregisterCallbackFunc.self)
+        }
         self.mtStopFunc = unsafeBitCast(stopSym, to: MTDeviceStopFunc.self)
+        if let releaseSym = dlsym(handle, "MTDeviceRelease") {
+            self.mtReleaseFunc = unsafeBitCast(releaseSym, to: MTDeviceReleaseFunc.self)
+        }
+        self.mtStartFunc = deviceStart
 
         guard let dev = createDefault() else {
             gestureLogger.warning("MTDeviceCreateDefault returned nil.")
@@ -211,10 +365,10 @@ public final class TrackpadGestureMonitor {
         self.mtDevice = dev
 
         let cb: MTContactCallback = { dev, touchesPtr, count, timestamp, frame in
-            guard let touchesPtr = touchesPtr, count >= 3 else {
-                if count < 3 {
-                    TrackpadGestureMonitor.shared.resetTouchState()
-                }
+            guard let token = TrackpadGestureMonitor.hardwareFrames.token() else { return 0 }
+            TrackpadGestureMonitor.recordHardwareFrame()
+            guard let touchesPtr = touchesPtr, count >= 3, count <= 16 else {
+                TrackpadGestureMonitor.enqueueHardwareFrame(fingerCount: 0, averageDistance: 0, token: token)
                 return 0
             }
 
@@ -230,6 +384,7 @@ public final class TrackpadGestureMonitor {
                 if stateVal == 1 || stateVal == 3 || stateVal == 4 {
                     let x = touchesPtr.load(fromByteOffset: offset + 32, as: Float.self)
                     let y = touchesPtr.load(fromByteOffset: offset + 36, as: Float.self)
+                    guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { continue }
                     sumX += x
                     sumY += y
                     points.append((x, y))
@@ -247,16 +402,18 @@ public final class TrackpadGestureMonitor {
                     sumDist += sqrtf(dx * dx + dy * dy)
                 }
                 let avgDist = CGFloat(sumDist / Float(activeCount))
-                TrackpadGestureMonitor.shared.processTouchFrame(
-                    fingerCount: activeCount,
-                    averageDistance: avgDist
+                TrackpadGestureMonitor.enqueueHardwareFrame(
+                    fingerCount: activeCount, averageDistance: avgDist, token: token
                 )
             } else {
-                TrackpadGestureMonitor.shared.resetTouchState()
+                TrackpadGestureMonitor.enqueueHardwareFrame(fingerCount: 0, averageDistance: 0, token: token)
             }
             return 0
         }
 
+        self.mtCallback = cb
+        Self.recordHardwareStart()
+        Self.hardwareFrames.begin()
         registerCallback(dev, cb)
         deviceStart(dev, 0)
         gestureLogger.info("MultitouchSupport hardware trackpad listener started.")
@@ -265,80 +422,52 @@ public final class TrackpadGestureMonitor {
     private func stopMultitouchSupport() {
         if let dev = mtDevice, let stop = mtStopFunc {
             stop(dev)
-            self.mtDevice = nil
         }
+    }
+
+    private func rebuildMultitouchSupport() {
+        Self.hardwareFrames.end()
+        if let dev = mtDevice {
+            mtStopFunc?(dev)
+            if let cb = mtCallback {
+                mtUnregisterFunc?(dev, cb)
+            }
+            mtReleaseFunc?(dev)
+            mtDevice = nil
+        }
+        startMultitouchSupport()
     }
 
     // MARK: - Gesture Processing Engine
 
+    private static func enqueueHardwareFrame(fingerCount: Int, averageDistance: CGFloat, token: UInt64) {
+        // The driver-owned touch buffer is never captured beyond its callback.
+        DispatchQueue.main.async {
+            guard hardwareFrames.accepts(token) else { return }
+            shared.processTouchFrame(fingerCount: fingerCount, averageDistance: averageDistance)
+        }
+    }
+
     private func processTouchFrame(fingerCount: Int, averageDistance: CGFloat) {
-        let pref = AppState.shared.trackpadGesture
-        let matches: Bool
-        switch pref {
-        case .off:
-            matches = false
-        case .three:
-            matches = fingerCount == 3
-        case .four:
-            matches = fingerCount >= 4 // 4 or 5 fingers
-        case .five:
-            matches = fingerCount >= 5
-        }
-
-        guard matches else {
-            resetTouchState()
-            return
-        }
-
-        let now = Date()
-        guard now.timeIntervalSince(lastTriggerTime) > cooldown else { return }
-
-        if state == .idle {
-            state = .began
-            initialDistance = averageDistance
-            lastDistance = averageDistance
-            gestureLogger.info("[CustomGesture]: 手指数符合(\(fingerCount))，进入预备状态")
-            return
-        }
-
-        state = .tracking
-        let delta = averageDistance - initialDistance
-        lastDistance = averageDistance
-
-        let progress = min(1.0, max(0.0, abs(delta) / maxPinchDistance))
-        gestureLogger.debug("[CustomGesture]: 进度 \(progress, format: .fixed(precision: 3))")
-
-        // delta < 0 means fingers are closing together (pinch in)
-        if delta < -pinchThreshold {
-            if !LaunchpadWindowController.shared.isVisible {
-                gestureLogger.info("[CustomGesture]: 完成 (四指捏合唤出)")
-                lastTriggerTime = now
-                state = .completed
-                initialDistance = 0
-                DispatchQueue.main.async {
-                    TrackpadGestureMonitor.restoreDesktopIfNeeded()
-                    LaunchpadWindowController.shared.show()
-                }
-            }
-        } else if delta > pinchThreshold {
-            // delta > 0 means fingers are spreading apart (pinch out)
-            if LaunchpadWindowController.shared.isVisible {
-                gestureLogger.info("[CustomGesture]: 完成 (张开收起)")
-                lastTriggerTime = now
-                state = .completed
-                initialDistance = 0
-                DispatchQueue.main.async {
-                    LaunchpadWindowController.shared.hide()
-                }
-            }
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard isRunning, let preference = activePreference else { return }
+        let action = recognizer.process(
+            fingerCount: fingerCount, averageDistance: averageDistance,
+            preference: preference, isVisible: LaunchpadWindowController.shared.isVisible,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        switch action {
+        case .show:
+            Self.restoreDesktopIfNeeded()
+            LaunchpadWindowController.shared.show()
+        case .hide:
+            LaunchpadWindowController.shared.hide()
+        case nil:
+            break
         }
     }
 
     private func resetTouchState() {
-        if state != .idle {
-            state = .idle
-            initialDistance = 0
-            lastDistance = 0
-        }
+        recognizer.reset()
     }
 }

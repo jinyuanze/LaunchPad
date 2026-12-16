@@ -25,6 +25,11 @@ let package = Package(
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedLibrary("sqlite3")
             ]
+        ),
+        .testTarget(
+            name: "LaunchOSTests",
+            dependencies: ["LaunchOS"],
+            path: "Tests/LaunchOSTests"
         )
     ]
 )
