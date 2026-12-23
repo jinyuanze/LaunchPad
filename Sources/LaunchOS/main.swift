@@ -13,6 +13,13 @@ public final class LaunchOSApplication: NSApplication {
                     PreferencesWindowController.shared.showWindow()
                     return
                 case "w":
+                    if AuxiliaryWindowPolicy.shouldCloseKeyWindowOnCommandW(
+                        keyWindow: NSApp.keyWindow,
+                        launchpadPanel: LaunchpadWindowController.shared.panel
+                    ) {
+                        NSApp.keyWindow?.performClose(nil)
+                        return
+                    }
                     if LaunchpadWindowController.shared.isVisible {
                         LaunchpadWindowController.shared.hide()
                         return
@@ -89,7 +96,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Only show Launchpad if manually opened by user; remain silent in background on login auto-start
-        if !startupDecision.shouldStaySilent {
+        if CommandLine.arguments.contains("--preferences") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                PreferencesWindowController.shared.showWindow()
+            }
+        } else if !startupDecision.shouldStaySilent {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 LaunchpadWindowController.shared.show()
             }

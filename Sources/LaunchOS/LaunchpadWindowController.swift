@@ -1143,13 +1143,18 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         if let panel = panel, let screen = resolveTargetScreen() {
             let mode = AppState.shared.displayMode
             let rect = windowFrame(for: screen, mode: mode)
-            panel.level = windowLevel(for: mode)
+            let targetLevel = windowLevel(for: mode)
+            if targetLevel.rawValue > panel.level.rawValue {
+                syncAuxiliaryWindowLevels(launchpadVisible: isVisible, launchpadLevel: targetLevel, orderAbovePanel: false)
+            }
+            panel.level = targetLevel
             panel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
             panel.hasShadow = false
             panel.setFrame(rect, display: true, animate: false)
             panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
             panel.contentView?.needsLayout = true
             panel.contentView?.layoutSubtreeIfNeeded()
+            syncAuxiliaryWindowLevels(launchpadVisible: isVisible, launchpadLevel: targetLevel, orderAbovePanel: true)
         }
         HotCornersMonitor.shared.start()
     }
@@ -1230,13 +1235,19 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         screenInfo = (NSScreen.screens.count, screen.visibleFrame)
         PagerInteractionState.shared.screenLayoutRevision &+= 1
 
+        let targetLevel = windowLevel(for: mode)
+        if targetLevel.rawValue > panel.level.rawValue {
+            syncAuxiliaryWindowLevels(launchpadVisible: isVisible, launchpadLevel: targetLevel, orderAbovePanel: false)
+        }
+
         panel.hasShadow = false
-        panel.level = windowLevel(for: mode)
+        panel.level = targetLevel
         panel.collectionBehavior = Self.desiredCollectionBehavior(for: mode)
         panel.setFrame(rect, display: true, animate: animate)
         panel.contentView?.frame = NSRect(origin: .zero, size: rect.size)
         panel.contentView?.needsLayout = true
         panel.contentView?.layoutSubtreeIfNeeded()
+        syncAuxiliaryWindowLevels(launchpadVisible: isVisible, launchpadLevel: targetLevel, orderAbovePanel: true)
 
         // Replicates `0x100042ce0`: updateDisplayMode calls `backgroundVC.updateBackground(immediately: false)`
         if modeChanged {
@@ -1276,9 +1287,11 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             ) {
                 // A reopen request may still need to bring the panel forward,
                 // but must not restart an already visible foreground at alpha 0.
+                syncAuxiliaryWindowLevels(launchpadVisible: true, launchpadLevel: panel.level, orderAbovePanel: false)
                 NSApp.activate(ignoringOtherApps: true)
                 panel.makeKeyAndOrderFront(nil)
                 panel.orderFrontRegardless()
+                syncAuxiliaryWindowLevels(launchpadVisible: true, launchpadLevel: panel.level, orderAbovePanel: true)
                 return
             }
             windowLogger.warning(
@@ -1354,6 +1367,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             backgroundViewController?.updateBackground(immediately: true)
         }
 
+        syncAuxiliaryWindowLevels(launchpadVisible: true, launchpadLevel: panel.level, orderAbovePanel: false)
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
@@ -1381,6 +1395,8 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             panel.makeKeyAndOrderFront(nil)
             panel.orderFrontRegardless()
         }
+
+        syncAuxiliaryWindowLevels(launchpadVisible: true, launchpadLevel: panel.level, orderAbovePanel: true)
 
         let targetPanel = panel
 
@@ -1451,8 +1467,53 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
             self.transitionState = .idle
             panel.alphaValue = 0.0
             panel.orderOut(nil)
+            self.syncAuxiliaryWindowLevels(launchpadVisible: false, launchpadLevel: .floating, orderAbovePanel: false)
             completion?()
         })
+    }
+
+    public var currentWindowLevel: NSWindow.Level {
+        panel?.level ?? windowLevel(for: AppState.shared.displayMode)
+    }
+
+    public var hasVisibleAuxiliaryWindow: Bool {
+        let uninstallerVisible = UninstallWindowController.shared.window?.isVisible ?? false
+        let prefsVisible = PreferencesWindowController.shared.window?.isVisible ?? false
+        let reorgVisible = ReorganizeLayoutWindowController.shared.window?.isVisible ?? false
+        return uninstallerVisible || prefsVisible || reorgVisible
+    }
+
+    public func syncAuxiliaryWindowLevels(
+        launchpadVisible: Bool? = nil,
+        launchpadLevel: NSWindow.Level? = nil,
+        orderAbovePanel: Bool = false
+    ) {
+        let visible = launchpadVisible ?? isVisible
+        let level = launchpadLevel ?? currentWindowLevel
+
+        PreferencesWindowController.shared.syncWindowLevel(
+            launchpadVisible: visible,
+            launchpadLevel: level
+        )
+        let prefsWindow = PreferencesWindowController.shared.window
+        let prefsVisible = prefsWindow?.isVisible ?? false
+        let prefsLevel = prefsWindow?.level ?? .floating
+
+        ReorganizeLayoutWindowController.shared.syncWindowLevel(
+            launchpadVisible: visible,
+            launchpadLevel: level,
+            preferencesVisible: prefsVisible,
+            preferencesLevel: prefsLevel
+        )
+
+        if orderAbovePanel, visible, let panel = panel, panel.isVisible {
+            if let prefsWindow, prefsWindow.isVisible {
+                prefsWindow.order(.above, relativeTo: panel.windowNumber)
+            }
+            if let reorgWindow = ReorganizeLayoutWindowController.shared.window, reorgWindow.isVisible {
+                reorgWindow.order(.above, relativeTo: panel.windowNumber)
+            }
+        }
     }
 
     public func windowDidResignKey(_ notification: Notification) {
@@ -1460,10 +1521,7 @@ public final class LaunchpadWindowController: NSObject, NSWindowDelegate {
         LaunchpadDragSession.shared.cancelDrag()
         PagerInteractionState.shared.cancelBlankAreaDrag()
         guard Date().timeIntervalSince(lastShowDate) > 0.5 else { return }
-        let uninstallerVisible = UninstallWindowController.shared.window?.isVisible ?? false
-        let prefsVisible = PreferencesWindowController.shared.window?.isVisible ?? false
-        let reorgVisible = ReorganizeLayoutWindowController.shared.window?.isVisible ?? false
-        if isVisible && !uninstallerVisible && !prefsVisible && !reorgVisible && !NSApp.isActive {
+        if isVisible && !hasVisibleAuxiliaryWindow && !NSApp.isActive {
             hide()
         }
     }
@@ -2942,6 +3000,7 @@ public struct LaunchpadRootView: View {
     private var blankPointerSurface: BlankAreaPointerSurface {
         BlankAreaPointerSurface(reboundDeadline: {
             let eligible = LaunchpadWindowController.shared.isVisible
+                && !LaunchpadWindowController.shared.hasVisibleAuxiliaryWindow
                 && state.browsingStyle == .paged && appManager.currentSearchQuery.isEmpty
                 && !pager.isDragging && pager.blankAreaDrag == nil
                 && !dragSession.isDragging && !dragSession.isCommittingDrop && dragSession.pressedItemID == nil
@@ -3023,7 +3082,9 @@ public struct LaunchpadRootView: View {
             }
         } else if !appManager.selectedGroupIDs.isEmpty {
             appManager.selectedGroupIDs.removeAll()
-        } else {
+        } else if AuxiliaryWindowPolicy.shouldDismissLaunchpadOnBlankTap(
+            hasVisibleAuxiliaryWindow: LaunchpadWindowController.shared.hasVisibleAuxiliaryWindow
+        ) {
             LaunchpadWindowController.shared.hide()
         }
     }

@@ -340,14 +340,27 @@ public final class InputEventMonitor {
         if event.type == .flagsChanged {
             let optionHeld = event.modifierFlags.contains(.option)
             if AppState.shared.enableOptionUninstallMode && LaunchpadWindowController.shared.isVisible {
-                DispatchQueue.main.async {
-                    ApplicationManager.shared.isUninstallJiggleMode = optionHeld
+                let isLaunchpadFocused = AuxiliaryWindowPolicy.shouldRouteLocalLaunchpadEvent(
+                    launchpadVisible: true,
+                    eventWindow: event.window,
+                    keyWindow: NSApp.keyWindow,
+                    launchpadPanel: LaunchpadWindowController.shared.panel
+                )
+                if isLaunchpadFocused || !optionHeld {
+                    DispatchQueue.main.async {
+                        ApplicationManager.shared.isUninstallJiggleMode = isLaunchpadFocused && optionHeld
+                    }
                 }
             }
             return false
         }
 
-        if event.type == .keyDown && LaunchpadWindowController.shared.isVisible {
+        if event.type == .keyDown && AuxiliaryWindowPolicy.shouldRouteLocalLaunchpadEvent(
+            launchpadVisible: LaunchpadWindowController.shared.isVisible,
+            eventWindow: event.window,
+            keyWindow: NSApp.keyWindow,
+            launchpadPanel: LaunchpadWindowController.shared.panel
+        ) {
             let appMgr = ApplicationManager.shared
             let cols = max(4, AppState.shared.columnsPerPage)
 
